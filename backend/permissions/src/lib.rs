@@ -238,13 +238,15 @@ impl PermissionService {
                 }
                 Ok(())
             }
+            // Every entry the write uses: the one of `credentialId` and each one its handles name.
             Operation::Write(args) => {
-                let e = storage.summary(args.credential_id())?;
-                if permitted(s, Some(&e.id), &e.tags, a) {
-                    Ok(())
-                } else {
-                    Err(denied())
+                for id in args.entries() {
+                    let e = storage.summary(&id)?;
+                    if !permitted(s, Some(&e.id), &e.tags, a) {
+                        return Err(denied());
+                    }
                 }
+                Ok(())
             }
             Operation::Pin { id, .. } => {
                 let e = storage.summary(id)?;

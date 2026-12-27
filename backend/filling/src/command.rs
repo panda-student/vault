@@ -1,8 +1,10 @@
-//! Programs vault runs itself. The caller writes placeholders such as
-//! `{{password}}` in the arguments, environment values or standard input; vault
-//! puts the stored values in, runs the program, waits for it and returns what it
-//! printed with every injected value masked. The secret never passes through
-//! the caller, so this works the same for any tool that takes a password.
+//! Programs vault runs itself. The caller writes placeholders in the
+//! arguments, environment values or standard input: a handle such as
+//! `{{vault:<entry id>.<group id>.password}}` names any entry, a short name such
+//! as `{{password}}` the credential of `credentialId`. vault puts the stored
+//! values in, runs the program, waits for it and returns what it printed with
+//! every injected value masked. The secret never passes through the caller, so
+//! this works the same for any tool that takes a password.
 use crate::inject::Injector;
 use serde_json::{Value, json};
 use std::{
@@ -15,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 use vault_contracts::{
-    credentials::EntryDetail,
     errors::{AppError, Result},
     filling::AskpassSession,
 };
@@ -75,7 +76,7 @@ fn gather(receiver: &Receiver<Output>) -> Output {
 /// `askpass`, when present, answers git/ssh/sudo password prompts of this
 /// program and its children; variables the caller set itself win.
 pub(crate) fn execute(
-    mut injector: Injector<'_>,
+    mut injector: Injector,
     spec: CommandSpec,
     askpass: Option<Box<dyn AskpassSession>>,
 ) -> Result<Value> {
@@ -97,7 +98,7 @@ pub(crate) fn execute(
         .timeout_seconds
         .unwrap_or(DEFAULT_SECONDS)
         .clamp(1, MAX_SECONDS);
-    // Every secret of the group is masked in the output, injected or not.
+    // Every secret of each group the command may name is masked, injected or not.
     injector.prime();
 
     let mut command = Command::new(injector.render(program)?.as_str());
@@ -199,18 +200,4 @@ pub(crate) fn execute(
         result["askpassAnswered"] = json!(answered);
     }
     Ok(result)
-}
-
-/// Builds the injector for a command write: `{{credential}}` stands for `field`.
-pub(crate) fn injector<'a>(
-    entry: &'a EntryDetail,
-    group_id: Option<&'a str>,
-    credential: Option<Zeroizing<String>>,
-    secret: bool,
-) -> Injector<'a> {
-    let injector = Injector::new(entry, group_id);
-    match credential {
-        Some(value) => injector.with_credential(value, secret),
-        None => injector,
-    }
 }

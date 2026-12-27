@@ -1,9 +1,11 @@
+use crate::inject::{Injector, Target};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
 };
 use vault_contracts::ports::system::SystemPlatform;
+use vault_contracts::write::{Destination, FileMode, SECRET_FIELDS, WriteArgs};
 use vault_contracts::{
     credentials::EntryDetail,
     errors::{AppError, Result},
@@ -12,7 +14,6 @@ use vault_contracts::{
 };
 use zeroize::Zeroizing;
 
-use vault_contracts::write::{Destination, FileMode, SECRET_FIELDS, WriteArgs};
 fn failed(code: &'static str) -> AppError {
     AppError::new(
         code,
@@ -24,16 +25,28 @@ pub(crate) fn execute(
     windows: &dyn SystemPlatform,
     args: WriteArgs,
 ) -> Result<Value> {
+    args.validate()?;
+    // A command may use credentials of several entries, each named by a handle.
+    let referenced = args.entries();
+    let handles: Vec<(String, String)> = args
+        .handles()
+        .into_iter()
+        .map(|handle| (handle.entry_id.to_owned(), handle.group_id.to_owned()))
+        .collect();
+    let WriteArgs {
+        credential_id,
+        service_id,
+        group_id,
+        field,
+        target,
+    } = args;
+    // Every target but a command fills one value of `credentialId`; validate() saw to both.
+    let primary = credential_id.as_deref().zip(field.as_deref());
     let resolve = || {
-        resolve_field(
-            vault,
-            &args.credential_id,
-            &args.field,
-            args.service_id.as_deref(),
-            args.group_id.as_deref(),
-        )
+        let (id, field) = primary.ok_or_else(AppError::invalid)?;
+        resolve_field(vault, id, field, service_id.as_deref(), group_id.as_deref())
     };
-    match args.target {
+    match target {
         Destination::Command {
             command,
             cwd,
@@ -41,29 +54,40 @@ pub(crate) fn execute(
             stdin,
             timeout_seconds,
         } => {
-            let entry = vault.get(&args.credential_id)?;
+            let mut entries = Vec::with_capacity(referenced.len());
+            for id in &referenced {
+                entries.push(vault.get(id)?);
+            }
+            // Short placeholders name the group of `credentialId`, which `entries()` lists first.
+            let has_primary = credential_id.is_some();
+            let injector = Injector::command(entries, has_primary, group_id.clone(), &handles);
             // `{{credential}}` stands for `field`; resolved only if it is used.
             let uses = |text: &str| text.contains("{{credential");
-            let credential = if command.iter().any(|item| uses(item))
+            let injector = if command.iter().any(|item| uses(item))
                 || env.values().any(|value| uses(value))
                 || stdin.as_deref().is_some_and(uses)
             {
-                Some(Zeroizing::new(field_of(
-                    &entry,
-                    &args.field,
-                    args.service_id.as_deref(),
-                    args.group_id.as_deref(),
-                )?))
+                match primary {
+                    Some((_, field)) => {
+                        let value = Zeroizing::new(field_of(
+                            &injector.entries()[0],
+                            field,
+                            service_id.as_deref(),
+                            group_id.as_deref(),
+                        )?);
+                        injector.with_credential(value, SECRET_FIELDS.contains(&field))
+                    }
+                    // A command of handles only has no such value; using it is
+                    // refused when the placeholder is rendered.
+                    None => injector,
+                }
             } else {
-                None
+                injector
             };
-            let secret = SECRET_FIELDS.contains(&args.field.as_str());
             // git, ssh and sudo ask through a helper rather than reading stdin;
-            // vault answers those prompts itself when they match this credential.
-            let askpass = askpass_answers(&entry, args.group_id.as_deref())
+            // vault answers those prompts itself when they match the credential.
+            let askpass = askpass_answers(injector.entries(), injector.targets())
                 .and_then(|answers| windows.askpass(answers).ok());
-            let injector =
-                crate::command::injector(&entry, args.group_id.as_deref(), credential, secret);
             crate::command::execute(
                 injector,
                 crate::command::CommandSpec {
@@ -77,7 +101,8 @@ pub(crate) fn execute(
             )
         }
         Destination::Auto(target) => {
-            let hosts = entry_hosts_of(vault, &args.credential_id)?;
+            let (id, _) = primary.ok_or_else(AppError::invalid)?;
+            let hosts = entry_hosts_of(vault, id)?;
             crate::auto::fill(windows, target, &hosts, resolve)
         }
         Destination::Input { target_id } => {
@@ -97,7 +122,7 @@ pub(crate) fn execute(
             // A password or token is only ever put in by vault itself: into a
             // program it runs, a browser page or a captured input field. Written
             // to a file it would be read back by whatever runs next.
-            if SECRET_FIELDS.contains(&args.field.as_str()) {
+            if primary.is_some_and(|(_, field)| SECRET_FIELDS.contains(&field)) {
                 return Err(AppError::new(
                     "SECRET_FILE_WRITE_FORBIDDEN",
                     "密码和 token 不能写进文件。需要它的程序请用 command 目标让 vault 自己运行并注入（环境变量、参数占位符或标准输入），登录网页请用 browser 或 input 目标。",
@@ -221,24 +246,40 @@ fn entry_hosts_of(vault: &dyn CredentialReader, id: &str) -> Result<Vec<String>>
     Ok(entry_hosts(&vault.get(id)?))
 }
 
-/// The account and secret an askpass helper may hand out, or `None` when the
-/// group holds no secret.
-fn askpass_answers(entry: &EntryDetail, group_id: Option<&str>) -> Option<AskpassAnswers> {
-    let group = entry.group(group_id).ok()?;
-    let secret = Zeroizing::new(group.field("secret").ok()?);
-    if secret.is_empty() {
-        return None;
+/// The account and secret an askpass helper may hand out: those of the first
+/// group the command names that holds a secret, or `None` when none does.
+fn askpass_answers<'a>(
+    entries: &[EntryDetail],
+    targets: impl Iterator<Item = &'a Target>,
+) -> Option<AskpassAnswers> {
+    for (index, group_id) in targets {
+        let Some(group) = entries
+            .get(*index)
+            .and_then(|entry| entry.group(group_id.as_deref()).ok())
+        else {
+            continue;
+        };
+        // A group without a password or token is passed over for the next one.
+        let Some(secret) = group
+            .field("secret")
+            .ok()
+            .filter(|secret| !secret.is_empty())
+            .map(Zeroizing::new)
+        else {
+            continue;
+        };
+        let account = group
+            .field("account")
+            .ok()
+            .filter(|account| !account.is_empty())
+            .map(Zeroizing::new);
+        return Some(AskpassAnswers {
+            account,
+            secret,
+            hosts: entry_hosts(&entries[*index]),
+        });
     }
-    let account = group
-        .field("account")
-        .ok()
-        .filter(|account| !account.is_empty())
-        .map(Zeroizing::new);
-    Some(AskpassAnswers {
-        account,
-        secret,
-        hosts: entry_hosts(entry),
-    })
+    None
 }
 
 /// Shared local resolution: no plaintext from this function is an MCP response.
