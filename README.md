@@ -56,7 +56,7 @@ Windows 便携凭据管理器：本地加密保存，人工直接编辑，AI 按
 | `pin_entries` | 按版本设置单条凭据的置顶状态 |
 | `organize` | 新增、重命名或删除标签 |
 | `capture_fill_target` | 按窗口和输入框名称定位，或捕获当前原生焦点；30 秒内单次使用 |
-| `write_credential` | 在本地使用凭据引用或句柄，填写目标、运行程序或写入文件 |
+| `write_credential` | 在本地使用句柄，填写目标、运行程序或写入文件 |
 | `export_entries` | 请求桌面端加密导出；口令由用户在桌面弹窗输入，AI 只得到状态与数量 |
 | `get_settings` | 读取全部设置：托盘、开机启动、MCP 默认 / 标签 / 单条权限规则、版本、数据目录与同步状态 |
 | `update_settings` | 修改非权限设置（`closeToTray`、`startupEnabled`、`sync`），整体生效或整体回滚 |
@@ -82,9 +82,9 @@ Windows 便携凭据管理器：本地加密保存，人工直接编辑，AI 按
 
 - `auto`：填写一个输入框。`value` 传句柄，再说明输入框在哪：网页 `port` + `selector`，控制台 `processId` 或 `windowTitle`，桌面 / 浏览器字段 `windowTitle`/`processId` + `fieldName`，或 `capture_fill_target` 返回的 `targetId`。本程序自己挑方法并逐个回退，结果显示实际使用的方法和不适用的尝试；控制台不是在等这个密码时拒绝，而不是乱输。
 - `command`：由本程序运行指定的程序，参数、环境变量值和标准输入里的句柄被替换，一条命令可以混用多个条目的凭据。程序输出中出现的密钥一律打码；git、ssh、sudo 的密码提示由本程序按凭据所属主机代答。
-- `file`：把一个非密钥字段写入本地文件，`value` 传句柄。默认仅新建，支持一个 `{{credential}}` 占位符；`replace` 模式仅替换现有 UTF-8 文件中的一个明确占位符，保留周围内容。`password`、`token`、`secret`、`basic` 不写入文件（`SECRET_FILE_WRITE_FORBIDDEN`）。
+- `file`：把一个非密钥字段写入本地文件，`value` 传句柄。默认仅新建，模板里用一个 `{{value}}` 标记标出值的位置（自定义标记用 `placeholder`）；`replace` 模式仅替换现有 UTF-8 文件中的一个明确标记，保留周围内容。`password`、`token`、`secret`、`basic` 不写入文件（`SECRET_FILE_WRITE_FORBIDDEN`）。
 
-旧的引用式写法仍然等价，两种写法不能混用：用 `credentialId` + `field`（多组时加 `groupId`，多个服务地址时加 `serviceId`）代替 `value`；`command` 里用 `{{password}}`、`{{token}}`、`{{secret}}`、`{{account}}`、`{{credential}}`、`{{basic}}` 短占位符，指向 `credentialId` 的那一组。
+值只由句柄指名。旧的引用式写法（`credentialId` + `field`）和 `{{password}}` 这类短占位符已经删除：多出来的参数报 `INVALID_INPUT`，短占位符报错并指出位置，不会被当作密码交给程序。
 
 窗口填写先聚焦、再写入，不自动导航、提交或按 Enter。`input_sent` 仅表示输入事件已发送。浏览器建议先按窗口标题和输入框的可访问名称定位，不能只依赖网页 DOM 焦点。例如：
 

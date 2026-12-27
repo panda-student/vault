@@ -32,44 +32,47 @@ try {
  const created=await call('create_entries',{kind:'password',title:'Permission fixture',url:'https://permission.invalid',secret});
  const {id,revision}=created.value;
  check('core-mutation-projection-is-minimal',!created.failed&&Object.keys(created.value).sort().join(',')==='id,revision,status');
+ const group=(await call('get_entries',{id})).value.groups[0].id;
+ const secretHandle=`{{vault:${id}.${group}.secret}}`,urlHandle=`{{vault:${id}.url}}`;
  const scenarios=[
   ['readMetadata',['search_entries','get_entries'],[['get_entries',{id}],['search_entries',{query:'Permission'}]]],
   ['create',['create_entries'],[['create_entries',{kind:'password',title:'denied',url:'https://permission.invalid',secret}]]],
   ['update',['update_entries'],[['update_entries',{id,expectedRevision:revision,title:'denied'}]]],
   ['delete',['delete_entries'],[['delete_entries',{id,expectedRevision:revision}]]],
-  ['fillInput',['capture_fill_target'],[['capture_fill_target',{}],['write_credential',{credentialId:id,field:'secret',target:{type:'auto',targetId:'invalid'}}],['write_credential',{credentialId:id,field:'secret',target:{type:'command',command:[process.execPath,'-e','']}}]]],
-  ['writeFile',['export_entries'],[['write_credential',{credentialId:id,field:'url',target:{type:'file',path:join(root,'denied.txt')}}]]],
+  ['fillInput',['capture_fill_target'],[['capture_fill_target',{}],['write_credential',{value:secretHandle,target:{type:'auto',targetId:'invalid'}}],['write_credential',{target:{type:'command',command:[process.execPath,'-e',''],env:{T:secretHandle}}}]]],
+  ['writeFile',['export_entries'],[['write_credential',{value:urlHandle,target:{type:'file',path:join(root,'denied.txt')}}]]],
  ];
  for(const [key,hidden,calls] of scenarios){
   await policy({[key]:false});
   const discovered=await names();check(`discovery-revoked:${key}`,hidden.every(name=>!discovered.includes(name)));
   for(const [name,args] of calls){const result=await call(name,args);check(`live-core-rejects:${key}:${name}`,result.failed&&result.value.code==='PERMISSION_DENIED');}
   if(key==='fillInput'){
-   const path=join(root,'allowed-file.txt'),result=await call('write_credential',{credentialId:id,field:'url',target:{type:'file',path}});
+   const path=join(root,'allowed-file.txt'),result=await call('write_credential',{value:urlHandle,target:{type:'file',path}});
    check('window-denial-does-not-disable-file',!result.failed&&(await readFile(path,'utf8'))==='https://permission.invalid');
-   const forbidden=await call('write_credential',{credentialId:id,field:'secret',target:{type:'file',path:join(root,'secret-file.txt')}});
+   const forbidden=await call('write_credential',{value:secretHandle,target:{type:'file',path:join(root,'secret-file.txt')}});
    check('secret-never-written-to-file',forbidden.failed&&forbidden.value.code==='SECRET_FILE_WRITE_FORBIDDEN');
   }
   if(key==='writeFile'){
-   const result=await call('write_credential',{credentialId:id,field:'secret',target:{type:'auto',targetId:'invalid'}});
+   const result=await call('write_credential',{value:secretHandle,target:{type:'auto',targetId:'invalid'}});
    check('file-denial-does-not-disable-window',!result.failed&&result.value.status==='target_unavailable');
   }
   await policy();check(`same-connection-restores:${key}`,(await names()).length===12);
  }
  await policy(Object.fromEntries(Object.keys(defaults).map(key=>[key,false])));
  check('all-revoked-only-config-discovered',(await names()).join(',')==='get_mcp_config');
- check('all-revoked-write-not-executed',(await call('write_credential',{credentialId:id,field:'secret',target:{type:'file',path:join(root,'all-denied.txt')}})).value.code==='PERMISSION_DENIED');
+ check('all-revoked-write-not-executed',(await call('write_credential',{value:secretHandle,target:{type:'file',path:join(root,'all-denied.txt')}})).value.code==='PERMISSION_DENIED');
  await policy({},false);check('master-off-hides-all-tools',(await names()).length===0);
  check('master-off-rejects-existing-connection',(await call('get_mcp_config')).value.code==='MCP_DISABLED');
  await policy();
  const current=await call('get_entries',{id});check('denied-mutations-preserve-original-entry',!current.failed&&current.value.revision===revision&&current.value.title==='Permission fixture');
  const made=await call('create_entries',{items:[{kind:'password',title:'scoped allowed',url:'https://permission.invalid',tags:['work'],secret},{kind:'password',title:'scoped hidden',url:'https://permission.invalid',tags:['work','production'],secret}]});
  const [allowed,hidden]=made.value.results;
+ const hiddenGroup=(await call('get_entries',{id:hidden.id})).value.groups[0].id,hiddenHandle=`{{vault:${hidden.id}.${hiddenGroup}.secret}}`;
  const objectPolicy=async patch=>run('python',['-c',inject,join(data,'vault.db'),JSON.stringify(patch)],{windowsHide:true});
  await objectPolicy({mcpAccess:false,mcpTagRules:{work:{access:true},production:{access:false}},mcpEntryRules:{}});
  const scoped=await call('search_entries',{});check('tag-scope-filters-wire-search',scoped.value.entries.length===1&&scoped.value.entries[0].id===allowed.id);
  check('mixed-scope-batch-read-is-denied',(await call('get_entries',{items:[{id:allowed.id},{id:hidden.id}]})).value.code==='PERMISSION_DENIED');
- check('hidden-file-write-denied',(await call('write_credential',{credentialId:hidden.id,field:'secret',target:{type:'file',path:join(root,'hidden-write.txt')}})).value.code==='PERMISSION_DENIED');
+ check('hidden-file-write-denied',(await call('write_credential',{value:hiddenHandle,target:{type:'file',path:join(root,'hidden-write.txt')}})).value.code==='PERMISSION_DENIED');
  await objectPolicy({mcpEntryRules:{[hidden.id]:{access:true}}});check('entry-override-restores-wire-read',!(await call('get_entries',{id:hidden.id})).failed);
  await objectPolicy({mcpAccess:true,mcpTagRules:{production:{update:false,delete:false,create:false}},mcpEntryRules:{}});
  const deniedUpdate=await call('update_entries',{items:[{id:allowed.id,expectedRevision:allowed.revision,title:'should roll back'},{id:hidden.id,expectedRevision:hidden.revision,title:'denied'}]});

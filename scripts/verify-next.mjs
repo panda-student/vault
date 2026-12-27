@@ -40,18 +40,20 @@ try{
  for(const query of ['MCP System','UVT','db-next.invalid']){
   const r=await call('search_entries',{query});check(`search:${query}`,r.value.entries.some(e=>e.id===db.id));
  }
- for(const [field,expected] of [['host','db-next.invalid'],['port','1521'],['database_name','ORCL']]){
+ // Every value is named by a handle; fields of the entry itself have no group.
+ const dbMeta=meta.value;
+ for(const field of ['host','port','database_name']){
   const path=join(root,`${field}.txt`);
-  const r=await call('write_credential',{credentialId:db.id,field,target:{type:'file',path}});
-  check(`local-field-write:${field}`,!r.failed&&(await readFile(path,'utf8'))===expected);
+  const r=await call('write_credential',{value:`{{vault:${db.id}.${field}}}`,target:{type:'file',path}});
+  check(`local-field-write:${field}`,!r.failed&&(await readFile(path,'utf8'))===meta.value.database[{host:'host',port:'port',database_name:'databaseName'}[field]]);
  }
- const secretFile=await call('write_credential',{credentialId:db.id,field:'secret',target:{type:'file',path:join(root,'secret.txt')}});
+ const secretFile=await call('write_credential',{value:dbMeta.groups[0].handles.secret,target:{type:'file',path:join(root,'secret.txt')}});
  check('secret-never-written-to-file',secretFile.failed&&secretFile.value.code==='SECRET_FILE_WRITE_FORBIDDEN');
  // Any program gets the secret from vault itself; its output comes back masked.
  const echo=[process.execPath,'-e','console.log(process.env.VAULT_SECRET===process.argv[1]?"same "+process.argv[1]:"differ")'];
- const ran=await call('write_credential',{credentialId:db.id,field:'secret',target:{type:'command',command:[...echo,'{{secret}}'],env:{VAULT_SECRET:'{{credential}}'}}});
+ const ran=await call('write_credential',{target:{type:'command',command:[...echo,dbMeta.groups[0].handles.secret],env:{VAULT_SECRET:dbMeta.groups[0].handles.password}}});
  check('command-receives-secret-and-output-is-masked',!ran.failed&&ran.value.status==='command_finished'&&ran.value.exitCode===0&&ran.value.stdout.trim()==='same ***'&&!JSON.stringify(ran.value).includes(secret));
- const stdin=await call('write_credential',{credentialId:db.id,field:'secret',target:{type:'command',command:[process.execPath,'-e','process.stdin.pipe(process.stdout)'],stdin:'in={{password}}'}});
+ const stdin=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','process.stdin.pipe(process.stdout)'],stdin:`in=${dbMeta.groups[0].handles.password}`}});
  check('command-stdin-masked',!stdin.failed&&stdin.value.stdout==='in=***');
  const poisoned=await call('update_entries',{id:db.id,expectedRevision:1,tags:[secret]});
  check('metadata-update',!poisoned.failed);
@@ -63,7 +65,7 @@ try{
  check('batch-delete-rollback',bad.failed&&!(await call('get_entries',{id:db.id})).failed);
  const removed=await call('delete_entries',{id:db.id,expectedRevision:2});
  check('soft-delete',!removed.failed&&(await call('get_entries',{id:db.id})).failed);
- check('deleted-write-blocked',(await call('write_credential',{credentialId:db.id,field:'secret',target:{type:'file',path:join(root,'deleted.txt')}})).failed);
+ check('deleted-write-blocked',(await call('write_credential',{value:dbMeta.groups[0].handles.secret,target:{type:'file',path:join(root,'deleted.txt')}})).failed);
  check('purge-tool-unavailable',(await call('trash.empty',{})).failed);
  check('removed-api-tool-unavailable',(await call('execute_api_request',{credentialId:api.id,path:'/'})).failed);
  // P1: 校验失败必须携带字段级 details，AI 才能定位字段自纠而不是盲试。
@@ -71,64 +73,65 @@ try{
  check('metadata-reports-known-site',(await call('get_entries',{id:detailTarget.id})).value.siteMissing===false);
  const mismatch=await call('update_entries',{id:api.id,expectedRevision:api.revision,url:'https://mismatch.invalid',services:[{protocol:'openai',url:'https://one.invalid/v1'}]});
  check('invalid-input-details-name-field',mismatch.failed&&Array.isArray(mismatch.value.details)&&mismatch.value.details.some(d=>d.field==='services'&&typeof d.reason==='string'&&d.reason.length>0));
- // One site holds several credential groups; filling picks a group by id.
+ // One site holds several credential groups; a handle names the group it belongs to.
  const site=(await call('create_entries',{items:[{kind:'password',url:'https://groups.invalid',groups:[{environment:'生产',account:'prod',password:secret},{environment:'测试',account:'test',token:'FAKE_GROUP_TOKEN_ONLY'}]}]})).value.results[0];
  const siteMeta=(await call('get_entries',{items:[{id:site.id}]})).value.results[0];
- check('groups-metadata-without-secrets',siteMeta.name==='groups.invalid'&&siteMeta.groups.length===2&&siteMeta.groups[0].hasPassword&&siteMeta.groups[1].hasToken&&!JSON.stringify(siteMeta).includes('FAKE_GROUP_TOKEN_ONLY'));
- const ambiguous=await call('write_credential',{credentialId:site.id,field:'token',target:{type:'command',command:[process.execPath,'-e',''],env:{T:'{{token}}'}}});
- check('several-groups-require-group-id',ambiguous.failed&&ambiguous.value.code==='GROUP_REQUIRED');
+ const [prod,test]=siteMeta.groups;
+ check('groups-metadata-without-secrets',siteMeta.name==='groups.invalid'&&siteMeta.groups.length===2&&prod.hasPassword&&test.hasToken&&!JSON.stringify(siteMeta).includes('FAKE_GROUP_TOKEN_ONLY'));
+ check('metadata-lists-handles-per-group',prod.handles.password===`{{vault:${site.id}.${prod.id}.password}}`&&prod.handles.token===undefined&&test.handles.token===`{{vault:${site.id}.${test.id}.token}}`&&typeof test.handles.basic==='string'&&prod.handles.account===`{{vault:${site.id}.${prod.id}.account}}`);
  const groupPath=join(root,'group-account.txt');
- const groupWrite=await call('write_credential',{credentialId:site.id,groupId:siteMeta.groups[1].id,field:'account',target:{type:'file',path:groupPath}});
+ const groupWrite=await call('write_credential',{value:test.handles.account,target:{type:'file',path:groupPath}});
  check('group-account-written-locally',!groupWrite.failed&&(await readFile(groupPath,'utf8'))==='test');
- const groupToken=await call('write_credential',{credentialId:site.id,groupId:siteMeta.groups[1].id,field:'token',target:{type:'file',path:join(root,'group-token.txt')}});
+ const groupToken=await call('write_credential',{value:test.handles.token,target:{type:'file',path:join(root,'group-token.txt')}});
  check('group-token-never-written-to-file',groupToken.failed&&groupToken.value.code==='SECRET_FILE_WRITE_FORBIDDEN');
- const groupRun=await call('write_credential',{credentialId:site.id,groupId:siteMeta.groups[1].id,field:'token',target:{type:'command',command:[process.execPath,'-e','console.log(process.env.T==="FAKE_GROUP_TOKEN_ONLY"?"ok "+process.env.T:"wrong")'],env:{T:'{{token}}'}}});
+ const groupRun=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','console.log(process.env.T==="FAKE_GROUP_TOKEN_ONLY"?"ok "+process.env.T:"wrong")'],env:{T:test.handles.token}}});
  check('group-token-injected-by-vault-only',!groupRun.failed&&groupRun.value.stdout.trim()==='ok ***'&&!JSON.stringify(groupRun.value).includes('FAKE_GROUP_TOKEN_ONLY'));
- // A handle names one credential in full; metadata lists it, so a command needs no credentialId and mixes entries.
+ // A command names each credential in full, needs nothing else, and mixes entries.
  const apiMeta=(await call('get_entries',{id:api.id})).value;
- const tokenOf=meta=>meta.groups.find(g=>g.hasToken).handles.token;
- check('metadata-lists-handles-per-group',tokenOf(apiMeta)===`{{vault:${api.id}.${apiMeta.groups.find(g=>g.hasToken).id}.token}}`&&siteMeta.groups[1].handles.token===`{{vault:${site.id}.${siteMeta.groups[1].id}.token}}`&&siteMeta.groups[0].handles.password===`{{vault:${site.id}.${siteMeta.groups[0].id}.password}}`&&siteMeta.groups[0].handles.token===undefined&&typeof siteMeta.groups[1].handles.basic==='string');
+ const tokenOf=entry=>entry.groups.find(g=>g.hasToken).handles.token;
  const compare=[process.execPath,'-e','console.log(process.env.A===process.argv[1]?"same":"differ")'];
- const asApi=await call('write_credential',{credentialId:api.id,field:'secret',target:{type:'command',command:[...compare,'{{secret}}'],env:{A:tokenOf(apiMeta)}}});
- check('handle-resolves-the-same-value-as-the-short-name',!asApi.failed&&asApi.value.stdout.trim()==='same');
- const asSite=await call('write_credential',{credentialId:site.id,groupId:siteMeta.groups[1].id,field:'token',target:{type:'command',command:[...compare,'{{token}}'],env:{A:siteMeta.groups[1].handles.token}}});
- check('handle-names-its-own-group',!asSite.failed&&asSite.value.stdout.trim()==='same');
- const mixed=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','const a=process.env.A,b=process.env.B;console.log(a&&b&&a!==b?"two-distinct-values":"unexpected")'],env:{A:tokenOf(apiMeta),B:siteMeta.groups[1].handles.token}}});
+ const asApi=await call('write_credential',{target:{type:'command',command:[...compare,apiMeta.groups.find(g=>g.hasToken).handles.secret],env:{A:tokenOf(apiMeta)}}});
+ check('secret-is-the-token-when-the-group-has-no-password',!asApi.failed&&asApi.value.stdout.trim()==='same');
+ const asSite=await call('write_credential',{target:{type:'command',command:[...compare,test.handles.secret],env:{A:prod.handles.password}}});
+ check('each-handle-names-its-own-group',!asSite.failed&&asSite.value.stdout.trim()==='differ');
+ const mixed=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','const a=process.env.A,b=process.env.B;console.log(a&&b&&a!==b?"two-distinct-values":"unexpected")'],env:{A:tokenOf(apiMeta),B:test.handles.token}}});
  check('command-mixes-handles-of-several-entries',!mixed.failed&&mixed.value.stdout.trim()==='two-distinct-values'&&!JSON.stringify(mixed.value).includes('FAKE_GROUP_TOKEN_ONLY'));
- const noCredential=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','']}});
- check('command-needs-a-credential-entry-or-a-handle',noCredential.failed&&noCredential.value.code==='INVALID_INPUT'&&noCredential.value.details?.some(d=>d.field==='command'));
- const bare=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e',''],env:{T:'{{password}}',U:tokenOf(apiMeta)}}});
- check('short-placeholder-needs-the-credential-entry',bare.failed&&bare.value.code==='INVALID_INPUT'&&bare.value.details?.some(d=>d.field==='placeholder'));
- // One spelling for every target: auto and file take the same handle as value; entry fields have no group.
- const localMeta=(await call('get_entries',{id:local.id})).value;
+ const noHandle=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','']}});
+ check('command-needs-a-handle',noHandle.failed&&noHandle.value.code==='INVALID_INPUT'&&noHandle.value.details?.some(d=>d.field==='command'));
+ const retired=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e',''],env:{T:'{{password}}',U:tokenOf(apiMeta)}}});
+ check('retired-short-names-are-refused',retired.failed&&retired.value.code==='INVALID_INPUT'&&retired.value.details?.some(d=>d.field==='placeholder'));
+ const reference=await call('write_credential',{credentialId:site.id,field:'token',target:{type:'file',path:join(root,'reference.txt')}});
+ check('reference-spelling-is-refused',reference.failed&&reference.value.code==='INVALID_INPUT');
+ // One spelling for every target: auto and file take the same handle as value.
  const valuePath=join(root,'value-account.txt');
- const byValue=await call('write_credential',{value:siteMeta.groups[1].handles.account,target:{type:'file',path:valuePath}});
+ const byValue=await call('write_credential',{value:test.handles.account,target:{type:'file',path:valuePath}});
  check('value-handle-writes-a-non-secret-field',!byValue.failed&&(await readFile(valuePath,'utf8'))==='test');
- for(const [field,path] of [[siteMeta.groups[1].handles.token,'value-token.txt'],[siteMeta.groups[0].handles.basic,'value-basic.txt']]){
-  const secretFile=await call('write_credential',{value:field,target:{type:'file',path:join(root,path)}});
-  check(`value-handle-never-writes-a-secret-to-file:${path}`,secretFile.failed&&secretFile.value.code==='SECRET_FILE_WRITE_FORBIDDEN');
+ const templatedPath=join(root,'templated.txt');
+ const templated=await call('write_credential',{value:prod.handles.account,target:{type:'file',path:templatedPath,template:'USER={{value}}\n'}});
+ check('file-marker-is-where-the-value-goes',!templated.failed&&(await readFile(templatedPath,'utf8'))==='USER=prod\n');
+ for(const handle of [test.handles.token,prod.handles.basic]){
+  const secretFile=await call('write_credential',{value:handle,target:{type:'file',path:join(root,'value-secret.txt')}});
+  check(`value-handle-never-writes-a-secret-to-file:${handle.endsWith('.token')?'token':'basic'}`,secretFile.failed&&secretFile.value.code==='SECRET_FILE_WRITE_FORBIDDEN');
  }
  for(const [handle,name,expected] of [[`{{vault:${local.id}.host}}`,'host','127.0.0.1'],[`{{vault:${local.id}.port}}`,'port','6379'],[`{{vault:${local.id}.database_name}}`,'name','0']]){
   const path=join(root,`entry-${name}.txt`);
   const entryField=await call('write_credential',{value:handle,target:{type:'file',path}});
   check(`entry-field-handle-has-no-group:${name}`,!entryField.failed&&(await readFile(path,'utf8'))===expected);
  }
- const basicRun=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','console.log(process.env.A===Buffer.from("prod:"+process.argv[1]).toString("base64")?"same":"differ")',siteMeta.groups[0].handles.password],env:{A:siteMeta.groups[0].handles.basic}}});
+ const basicRun=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','console.log(process.env.A===Buffer.from("prod:"+process.argv[1]).toString("base64")?"same":"differ")',prod.handles.password],env:{A:prod.handles.basic}}});
  check('basic-handle-is-the-base64-of-account-and-secret',!basicRun.failed&&basicRun.value.stdout.trim()==='same');
  const service=apiMeta.services.at(-1);
  const serviceRun=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','console.log(process.env.A)'],env:{A:`{{vault:${api.id}.${service.id}.service_url}}`}}});
  check('service-url-handle-names-an-api-address',!serviceRun.failed&&serviceRun.value.stdout.trim()===service.url);
  const anyService=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e',''],env:{A:`{{vault:${api.id}.service_url}}`}}});
  check('service-url-handle-needs-the-address-when-there-are-several',apiMeta.services.length>1&&anyService.failed&&anyService.value.code==='SERVICE_REQUIRED');
- const both=await call('write_credential',{value:siteMeta.groups[1].handles.token,credentialId:site.id,field:'token',target:{type:'file',path:join(root,'both.txt')}});
- check('value-and-reference-are-never-mixed',both.failed&&both.value.code==='INVALID_INPUT'&&both.value.details?.some(d=>d.field==='value'));
  const groupless=await call('write_credential',{value:`{{vault:${site.id}.password}}`,target:{type:'file',path:join(root,'groupless.txt')}});
  check('a-groups-field-is-not-named-without-its-group',groupless.failed&&groupless.value.code==='INVALID_INPUT'&&groupless.value.details?.some(d=>d.field==='value'));
  for(const [type,target] of [['browser',{port:9222,selector:'input[type=password]'}],['input',{targetId:'unused'}]]){
-  const old=await call('write_credential',{value:siteMeta.groups[1].handles.token,target:{type,...target}});
+  const old=await call('write_credential',{value:test.handles.token,target:{type,...target}});
   check(`old-${type}-target-is-refused`,old.failed&&old.value.code==='INVALID_INPUT');
  }
- const captured=await call('write_credential',{value:siteMeta.groups[1].handles.token,target:{type:'auto',targetId:'invalid'}});
+ const captured=await call('write_credential',{value:test.handles.token,target:{type:'auto',targetId:'invalid'}});
  check('auto-with-a-captured-target-refuses-an-unknown-target',!captured.failed&&captured.value.status==='target_unavailable');
  // Encoding slips a model commonly makes are repaired instead of rejected.
  const slipped=await call('update_entries',{items:JSON.stringify([{id:site.id,expectedRevision:String(siteMeta.revision),title:null,groups:{id:siteMeta.groups[0].id,environment:'正式'}}])});
