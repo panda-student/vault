@@ -772,6 +772,146 @@ fn file_and_window_permissions_are_independent_and_checked_before_execution() {
     );
     assert!(!dir.path().join("denied.txt").exists());
 }
+// 句柄让一条命令用到多个条目的凭据：每个条目都按规则检查，命令照常运行且 MCP 返回里没有明文，
+// 元数据随每组凭据给出句柄。
+#[test]
+fn command_handles_check_every_entry_and_metadata_lists_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = open(dir.path(), false).unwrap();
+    let mcp = open(dir.path(), true).unwrap();
+    let first = create(&desktop, "first handle fixture");
+    let second: EntryInput = serde_json::from_value(json!({
+        "kind":"password","title":"second handle fixture","url":"https://second.invalid",
+        "groups":[{"environment":"prod","account":"second-user","token":"SECOND_HANDLE_TOKEN_4242"}]
+    }))
+    .unwrap();
+    let second = desktop
+        .call::<Vec<EntrySummary>>(Operation::Create(vec![second]))
+        .unwrap()
+        .remove(0);
+
+    let shown = mcp
+        .execute(Operation::Read(vec![first.id.clone(), second.id.clone()]))
+        .unwrap();
+    let handle = |entry: usize, field: &str| {
+        shown[entry]["groups"][0]["handles"][field]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        handle(0, "password"),
+        format!("{{{{vault:{}.{}.password}}}}", first.id, first.groups[0].id)
+    );
+    assert_eq!(
+        handle(1, "token"),
+        format!("{{{{vault:{}.{}.token}}}}", second.id, second.groups[0].id)
+    );
+    assert_eq!(
+        handle(1, "account"),
+        format!(
+            "{{{{vault:{}.{}.account}}}}",
+            second.id, second.groups[0].id
+        )
+    );
+    // 这一组只有 token：没有 password 句柄。
+    assert!(shown[1]["groups"][0]["handles"].get("password").is_none());
+    let found = mcp
+        .execute(Operation::Search(Search::new(
+            "handle fixture".into(),
+            None,
+        )))
+        .unwrap();
+    for entry in found["entries"].as_array().unwrap() {
+        assert!(entry["groups"][0]["handles"].is_object());
+    }
+    for value in [&shown, &found] {
+        let text = value.to_string();
+        assert!(!text.contains("FAKE_CORE_TEST_SECRET_8192"));
+        assert!(!text.contains("SECOND_HANDLE_TOKEN_4242"));
+    }
+
+    // 只写句柄：不需要 credentialId，一条命令混用两个条目，输出里两处都是 ***。
+    let line = if cfg!(windows) {
+        "echo A=%VAULT_A% B=%VAULT_B%"
+    } else {
+        "echo A=$VAULT_A B=$VAULT_B"
+    };
+    let program: Vec<&str> = if cfg!(windows) {
+        vec!["cmd", "/d", "/c", line]
+    } else {
+        vec!["sh", "-c", line]
+    };
+    let command = |env: serde_json::Value| {
+        Operation::Write(
+            serde_json::from_value(
+                json!({"target":{"type":"command","command":program,"env":env}}),
+            )
+            .unwrap(),
+        )
+    };
+    let result = mcp
+        .execute(command(
+            json!({"VAULT_A":handle(0,"password"),"VAULT_B":handle(1,"token")}),
+        ))
+        .unwrap();
+    assert_eq!(result["status"], "command_finished");
+    let stdout = result["stdout"].as_str().unwrap();
+    assert!(stdout.contains("A=*** B=***"), "{stdout}");
+    let text = result.to_string();
+    assert!(!text.contains("FAKE_CORE_TEST_SECRET_8192"));
+    assert!(!text.contains("SECOND_HANDLE_TOKEN_4242"));
+
+    // 其中一个条目被规则拒绝：整条命令在运行前拒绝，另一个条目单独用不受影响。
+    let mut policy = settings(&desktop);
+    policy.mcp_entry_rules.insert(
+        second.id.clone(),
+        PermissionRule {
+            fill_input: Some(false),
+            ..Default::default()
+        },
+    );
+    desktop.execute(Operation::SaveSettings(policy)).unwrap();
+    assert_eq!(
+        mcp.execute(command(
+            json!({"VAULT_A":handle(0,"password"),"VAULT_B":handle(1,"token")})
+        ))
+        .unwrap_err()
+        .code,
+        "PERMISSION_DENIED"
+    );
+    assert!(
+        mcp.execute(command(json!({"VAULT_A":handle(0,"password")})))
+            .unwrap()["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("A=***")
+    );
+
+    // 既没有 credentialId 也没有句柄、或短占位符无条目可指：报错并指出字段，不运行任何程序。
+    let neither = Operation::Write(
+        serde_json::from_value(json!({"target":{"type":"command","command":program}})).unwrap(),
+    );
+    let error = mcp.execute(neither).unwrap_err();
+    assert_eq!(error.code, "INVALID_INPUT");
+    assert_eq!(error.details.unwrap()[0].field, "command");
+    let bare = mcp
+        .execute(command(
+            json!({"VAULT_A":handle(0,"password"),"VAULT_B":"{{password}}"}),
+        ))
+        .unwrap_err();
+    assert_eq!(bare.details.unwrap()[0].field, "placeholder");
+    let file = Operation::Write(
+        serde_json::from_value(
+            json!({"field":"account","target":{"type":"file","path":dir.path().join("handles.txt")}}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        mcp.execute(file).unwrap_err().details.unwrap()[0].field,
+        "credentialId"
+    );
+}
 #[test]
 fn master_switch_revokes_config() {
     let old = Settings::default();

@@ -1,15 +1,43 @@
 //! AI-safe projection: redact before filtering to prevent a search oracle.
+use serde_json::{Map, Value, json};
 use vault_contracts::{
     credentials::{Kind, Settings},
     errors::{AppError, Result},
     operations::Search,
+    write::Handle,
 };
 use vault_credentials::CredentialService;
 use vault_permissions::output::SharedGuard;
 
-use serde_json::{Value, json};
 pub(crate) fn metadata(core: &CredentialService, guard: &SharedGuard, id: &str) -> Result<Value> {
     let summary = core.summary(id)?;
+    // Each group lists the handles a command target takes, so a credential is
+    // used without a second call. A handle names its credential and holds no secret.
+    let groups: Vec<Value> = summary
+        .groups
+        .iter()
+        .map(|group| {
+            let has_secret = group.has_password || group.has_token;
+            let mut handles = Map::new();
+            for (field, present) in [
+                ("password", group.has_password),
+                ("token", group.has_token),
+                ("secret", has_secret),
+                ("basic", has_secret),
+                ("account", !group.account.is_empty()),
+            ] {
+                if present {
+                    handles.insert(
+                        field.into(),
+                        json!(Handle::placeholder(&summary.id, &group.id, field)),
+                    );
+                }
+            }
+            let mut value = json!(group);
+            value["handles"] = Value::Object(handles);
+            value
+        })
+        .collect();
     vault_permissions::output::scrub(
         guard,
         json!({
@@ -17,7 +45,7 @@ pub(crate) fn metadata(core: &CredentialService, guard: &SharedGuard, id: &str) 
             "kind":summary.kind,
             "title":summary.title,
             "name":summary.name,
-            "groups":summary.groups,
+            "groups":groups,
             "url":summary.url,
             "documentationUrl":summary.documentation_url,
             "services":summary.services,
