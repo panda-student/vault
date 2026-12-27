@@ -805,3 +805,201 @@ fn desktop_sync_methods_are_closed_to_mcp() {
         "SYNC_NOT_CONFIGURED"
     );
 }
+
+/// An entry with one group that holds both a password and a token.
+fn one_login(session: &CoreSession) -> EntrySummary {
+    session
+        .call::<Vec<EntrySummary>>(Operation::Create(vec![serde_json::from_value(
+            json!({
+                "kind": "api", "title": "One login",
+                "services": [{"protocol": "custom", "url": "https://one.invalid"}],
+                "groups": [{"account": "one-user", "password": "FAKE_SYNC_PASSWORD_3", "token": "FAKE_SYNC_TOKEN_3"}]
+            }),
+        )
+        .unwrap()]))
+        .unwrap()
+        .remove(0)
+}
+
+fn saved(session: &CoreSession, name: &str) -> Value {
+    serde_json::from_slice(&session.service.storage.sync_blob(name).unwrap().unwrap()).unwrap()
+}
+
+/// What the version before handles saved in place of a handle: the entry and
+/// the optional group its secret was read from.
+fn as_saved_before_handles(session: &CoreSession, field: &str, entry: &str, group: Option<&str>) {
+    for name in ["config", "state"] {
+        let mut blob = saved(session, name);
+        let mut reference = json!({"credentialId": entry});
+        if let Some(group) = group {
+            reference["groupId"] = json!(group);
+        }
+        blob["target"][field] = reference;
+        session
+            .service
+            .storage
+            .store_sync_blob(name, Some(&serde_json::to_vec(&blob).unwrap()))
+            .unwrap();
+    }
+}
+
+#[test]
+fn settings_saved_before_handles_are_brought_to_handles_when_the_program_starts() {
+    let remote = Arc::new(Remote::default());
+    let a = device(&remote);
+    let both = sync_source(&a.session);
+    let one = one_login(&a.session);
+    let (login, pat) = (&both.groups[0], &both.groups[1]);
+    let handle = Handle::placeholder;
+    let github = json!({"owner": "o", "repo": "r"});
+    let webdav = json!({"url": "https://dav.example.com"});
+    for (named, kind, location, field, entry, group, expected, name, value) in [
+        (
+            "a token by its group",
+            "github",
+            github.clone(),
+            "token",
+            both.id.as_str(),
+            Some(pat.id.as_str()),
+            handle(&both.id, &pat.id, "token"),
+            "o/r",
+            "FAKE_SYNC_TOKEN_1",
+        ),
+        (
+            "the password of a group without a token",
+            "github",
+            github.clone(),
+            "token",
+            both.id.as_str(),
+            Some(login.id.as_str()),
+            handle(&both.id, &login.id, "password"),
+            "o/r",
+            "FAKE_SYNC_PASSWORD_1",
+        ),
+        (
+            "a WebDAV password by its group",
+            "webdav",
+            webdav.clone(),
+            "credential",
+            both.id.as_str(),
+            Some(login.id.as_str()),
+            handle(&both.id, &login.id, "password"),
+            "dav-user",
+            "FAKE_SYNC_PASSWORD_1",
+        ),
+        (
+            "the token of the entry's only group, none named",
+            "github",
+            github.clone(),
+            "token",
+            one.id.as_str(),
+            None,
+            handle(&one.id, &one.groups[0].id, "token"),
+            "o/r",
+            "FAKE_SYNC_TOKEN_3",
+        ),
+        (
+            "the password of the entry's only group, none named",
+            "webdav",
+            webdav.clone(),
+            "credential",
+            one.id.as_str(),
+            None,
+            handle(&one.id, &one.groups[0].id, "password"),
+            "one-user",
+            "FAKE_SYNC_PASSWORD_3",
+        ),
+    ] {
+        let mut target = location;
+        target["kind"] = json!(kind);
+        target[field] = json!(expected);
+        a.session
+            .invoke(
+                "sync.configure",
+                json!({"target": target, "passphrase": PASSPHRASE}),
+            )
+            .unwrap();
+        let settings = (saved(&a.session, "config"), saved(&a.session, "state"));
+
+        // Already saved by handle: nothing to do.
+        a.session.upgrade_sync_settings();
+        assert_eq!(
+            (saved(&a.session, "config"), saved(&a.session, "state")),
+            settings,
+            "{named}"
+        );
+
+        // What the previous version left: unreadable until the program starts.
+        as_saved_before_handles(&a.session, field, entry, group);
+        assert!(a.session.sync_config().is_err(), "{named}");
+        a.session.upgrade_sync_settings();
+        // Exactly the settings this version writes, passphrase and agreed base included.
+        assert_eq!(saved(&a.session, "config"), settings.0, "{named}");
+        assert_eq!(saved(&a.session, "state"), settings.1, "{named}");
+        a.session.invoke("sync.run", json!({})).unwrap();
+        assert_eq!(
+            remote.last_login()[1..],
+            [name, value].map(str::to_owned),
+            "{named}"
+        );
+        // Once is enough.
+        let config = saved(&a.session, "config");
+        a.session.upgrade_sync_settings();
+        assert_eq!(saved(&a.session, "config"), config, "{named}");
+    }
+
+    // A folder target and no settings at all are left as they are.
+    configure(&a.session, PASSPHRASE).unwrap();
+    let settings = (saved(&a.session, "config"), saved(&a.session, "state"));
+    a.session.upgrade_sync_settings();
+    assert_eq!(
+        (saved(&a.session, "config"), saved(&a.session, "state")),
+        settings
+    );
+}
+
+#[test]
+fn a_reference_that_resolved_to_nothing_still_reports_nothing() {
+    let remote = Arc::new(Remote::default());
+    let a = device(&remote);
+    let both = sync_source(&a.session);
+    // Start from settings this version wrote.
+    a.session
+        .invoke(
+            "sync.configure",
+            json!({
+                "target": {"kind": "github", "owner": "o", "repo": "r",
+                           "token": Handle::placeholder(&both.id, &both.groups[1].id, "token")},
+                "passphrase": PASSPHRASE,
+            }),
+        )
+        .unwrap();
+    for (named, entry, group) in [
+        (
+            "an entry that is not in the vault",
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        ),
+        (
+            "no group named for an entry with several",
+            both.id.clone(),
+            None,
+        ),
+    ] {
+        as_saved_before_handles(&a.session, "token", &entry, group);
+        assert!(a.session.sync_config().is_err(), "{named}");
+        a.session.upgrade_sync_settings();
+        // Readable again, so the user can see and change the target.
+        let status = a.session.sync_status().unwrap();
+        assert_eq!(
+            status.target.unwrap().credential(),
+            Some(Handle::placeholder(&entry, "", "token").as_str()),
+            "{named}"
+        );
+        // The run says what the reference would have said, and nothing is opened.
+        let opened = remote.opened.load(Ordering::SeqCst);
+        let error = a.session.invoke("sync.run", json!({})).unwrap_err();
+        assert_eq!(error.code, "SYNC_CREDENTIAL_MISSING", "{named}");
+        assert_eq!(remote.opened.load(Ordering::SeqCst), opened, "{named}");
+    }
+}

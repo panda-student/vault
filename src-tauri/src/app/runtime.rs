@@ -55,8 +55,15 @@ pub(super) fn desktop(
                 state
                     .backend
                     .start(app.handle().clone(), state.core.clone())?;
+                // Saved sync settings are brought to this version's format once
+                // the update is known to be healthy: a rollback must find them
+                // as the previous version left them.
+                if state.update_health.is_none() {
+                    state.core.upgrade_sync_settings();
+                }
                 if let Some((path, token)) = &state.update_health {
                     std::fs::write(path, token)?;
+                    state.core.upgrade_sync_settings();
                 }
                 #[cfg(feature = "test-support")]
                 if is_smoke {

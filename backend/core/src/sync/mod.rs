@@ -9,6 +9,7 @@ mod worker;
 
 use crate::context::{CoreSession, now};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::{
     collections::BTreeSet,
     path::PathBuf,
@@ -19,6 +20,7 @@ use std::{
     time::Instant,
 };
 use vault_contracts::{
+    credentials::select_group,
     errors::{AppError, Result},
     ports::{
         repository::CredentialReader,
@@ -28,7 +30,7 @@ use vault_contracts::{
         DEFAULT_INTERVAL, ResolvedTarget, SyncChoice, SyncConflict, SyncError, SyncOutcome,
         SyncRecord, SyncStatusView, SyncTarget,
     },
-    write::handle_of,
+    write::{Handle, handle_of},
 };
 use vault_sync::merge::{self, Base, Input};
 use vault_transfer::sync::{self as container, SyncKey};
@@ -381,6 +383,70 @@ impl CoreSession {
         self.load(CONFIG)
     }
 
+    /// Bring the saved sync settings to the format of this version. Before
+    /// handles, a target named its secret by an entry and a group; it names it
+    /// by a handle from now on, exactly as the dialog and MCP send it. Nothing
+    /// else in the saved settings is touched, the passphrase included.
+    ///
+    /// Called once at start, after an update is known to be healthy so that a
+    /// rollback finds the settings as the previous version left them. Best
+    /// effort: a blob that cannot be read is left alone and sync reports it.
+    pub fn upgrade_sync_settings(&self) {
+        let Ok(_run) = self.service.sync.lock_run() else {
+            return;
+        };
+        for name in [CONFIG, STATE] {
+            let Ok(Some(mut blob)) = self.load::<Value>(name) else {
+                continue;
+            };
+            let Some(target) = blob.get_mut("target") else {
+                continue;
+            };
+            let Some((field, kind, entry, group)) =
+                reference_in(target).map(|(field, entry, group)| {
+                    (
+                        field,
+                        target["kind"].as_str().unwrap_or_default().to_owned(),
+                        entry.to_owned(),
+                        group.map(str::to_owned),
+                    )
+                })
+            else {
+                continue;
+            };
+            target[field] = Value::String(self.referenced_handle(&kind, &entry, group.as_deref()));
+            if self.save(name, Some(&blob)).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// The handle of what a saved reference resolved to: the password of its
+    /// group for WebDAV; its token for GitHub, or its password when it has
+    /// none. The entry is read for that choice only. When it cannot be found,
+    /// the handle keeps the field the reference would have failed on, and the
+    /// next run reports the credential as missing the same way.
+    fn referenced_handle(&self, kind: &str, entry: &str, group: Option<&str>) -> String {
+        let chosen = self
+            .service
+            .storage
+            .summary(entry)
+            .ok()
+            .and_then(|summary| {
+                select_group(&summary.groups, group, |g| g.id.as_str())
+                    .ok()
+                    .map(|g| (g.id.clone(), referenced_field(kind, g.has_token)))
+            });
+        match chosen {
+            Some((id, field)) => Handle::placeholder(entry, &id, field),
+            None => Handle::placeholder(
+                entry,
+                group.unwrap_or_default(),
+                referenced_field(kind, true),
+            ),
+        }
+    }
+
     /// The saved sync passphrase, so MCP output never echoes it.
     /// A sync config that cannot be read holds no passphrase anyone can see,
     /// so it must not stop every MCP call; sync itself reports the damage.
@@ -461,6 +527,38 @@ fn default_device() -> String {
         .ok()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "此电脑".into())
+}
+
+/// A target saved before handles: the field that held the reference, the
+/// entry it named and its optional group.
+fn reference_in(target: &Value) -> Option<(&'static str, &str, Option<&str>)> {
+    let field = match target["kind"].as_str()? {
+        "webdav" => "credential",
+        "github" => "token",
+        _ => return None,
+    };
+    let reference = target.get(field)?;
+    if !reference.is_object() {
+        return None;
+    }
+    let entry = reference["credentialId"]
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    Some((
+        field,
+        entry,
+        reference["groupId"].as_str().filter(|id| !id.is_empty()),
+    ))
+}
+
+/// The field a reference resolved to, the rule the version before handles
+/// applied: a WebDAV password; a GitHub token, or the password without one.
+fn referenced_field(kind: &str, has_token: bool) -> &'static str {
+    match kind {
+        "webdav" => "password",
+        _ if has_token => "token",
+        _ => "password",
+    }
 }
 
 fn not_configured() -> AppError {
