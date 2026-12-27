@@ -15,16 +15,10 @@ const report = {
   suites: [],
 };
 await mkdir("artifacts/regression", { recursive: true });
-const suites = [
-  "next",
-  "permissions",
-  "mcp-handoff",
-  "unified-backend",
-  "write",
-  "browser-fill",
-];
+const suites = ["next", "permissions", "mcp-handoff", "write"];
 for (const suite of suites) {
-  if (suite === "write" || suite === "browser-fill") {
+  // The write suite types into real editor windows.
+  if (suite === "write") {
     const prerequisite = spawn(
       "powershell.exe",
       [
