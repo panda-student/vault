@@ -20,37 +20,40 @@ tokens are kept. Change a group by passing its groups[].id, add a group by omitt
 the id, delete groups with removeGroups.
 
 Passwords and tokens are put in only by vault itself, with write_credential; they
-never reach you. Ask vault to put the value wherever the work needs it:
+never reach you. Every value is named by a handle,
+{{vault:<entryId>.<groupId>.<field>}} (password, token, secret, basic or account);
+search and get list the handles of every group. Ask vault to put the value
+wherever the work needs it:
 - A program or script, whatever the tool: target.type=command. Give the command,
-  and write placeholders in its arguments, in env values (e.g. {"QQ_AUTH":
-  "{{secret}}"}) or in stdin. A handle names one credential in full,
-  {{vault:<entryId>.<groupId>.<field>}} (password, token, secret, basic or
-  account); search and get list the handles of every group, so copy them into the
-  command and leave credentialId, field and groupId out. One command may mix
-  handles of several entries. The short names {{password}}, {{token}}, {{secret}}
-  and {{account}} refer to the entry of credentialId instead. vault runs the
+  and write handles in its arguments, in env values (e.g. {"QQ_AUTH":
+  "{{vault:<entryId>.<groupId>.secret}}"}) or in stdin; leave credentialId, field
+  and groupId out. One command may mix handles of several entries. Fields of the
+  entry itself have no group: {{vault:<entryId>.url}}, host, port. vault runs the
   program, waits and returns exitCode, stdout and stderr with the values masked.
   git, ssh and sudo password prompts of that program are answered by vault itself
   when they name the host of the credential used.
-- Any field the user asks you to fill: target.type=auto. Say where it is and vault
-  picks the method and falls back on its own: port+selector for a web page,
-  processId (or windowTitle) alone for a console waiting for a password,
-  windowTitle/processId+fieldName for a desktop or browser field. The result names
-  the method used and the attempts that did not apply. A console that is not
-  waiting for a password is refused, never typed into; a terminal window such as
-  Windows Terminal is refused with terminal_window, so pass the processId of the
-  program asking for the password.
-- Specific methods: target.type=browser (port + CSS selector of an Edge/Chrome
-  started with --remote-debugging-port), or capture_fill_target then
-  target.type=input for a native window.
-write_credential with target.type=file writes only non-secret fields (account, url,
-host, port, ...); password, token and secret are refused. Pass groupId when the entry
-has several groups and serviceId when field=service_url and it has several addresses.
+- Any field the user asks you to fill: target.type=auto with value = the handle.
+  Say where it is and vault picks the method and falls back on its own:
+  port+selector for a web page, processId (or windowTitle) alone for a console
+  waiting for a password, windowTitle/processId+fieldName for a desktop or
+  browser field, or the targetId of capture_fill_target for keystrokes into a
+  native field. The result names the method used and the attempts that did not
+  apply. A console that is not waiting for a password is refused, never typed
+  into; a terminal window such as Windows Terminal is refused with
+  terminal_window, so pass the processId of the program asking for the password.
+- A non-secret field (account, url, host, port, ...) into a local file:
+  target.type=file with value = the handle. password, token, secret and basic are
+  refused there.
+The reference spelling still means the same values: credentialId with field (and
+groupId, serviceId) instead of value, and in a command the short names
+{{password}}, {{token}}, {{secret}}, {{account}}, {{credential}} and {{basic}}
+for the entry of credentialId.
 
-Capture a writable target before filling. For browsers use
-windowTitle+fieldName+expectedPassword to acquire native focus. input_sent means
-keyboard events were dispatched, not proof that a page accepted the value. Input is
-inserted at caret/selection without clearing or submitting.
+capture_fill_target is needed only for a native field without an accessible name:
+empty arguments take the current native caret (DOM focus alone is insufficient);
+pass its targetId to auto. input_sent means keyboard events were dispatched, not
+proof that a page accepted the value. Input is inserted at caret/selection without
+clearing or submitting.
 
 Errors are returned as tool results with isError, a code and a details array naming
 the field and reason; fix the named field and retry.
