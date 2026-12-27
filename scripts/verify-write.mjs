@@ -76,7 +76,7 @@ try{
   const captured=await call('capture_fill_target',{});
   report[editor].captureStatus=captured.value.status;
   check(`Actual ${editor} target captured`,!captured.failed&&captured.value.status==='target_captured'&&captured.value.processId===focus.processId);
-  const written=await call('write_credential',{...args,target:{type:'input',targetId:captured.value.targetId}});
+  const written=await call('write_credential',{...args,target:{type:'auto',targetId:captured.value.targetId}});
   report[editor].writeStatus=written.value.status;
   check(`Actual ${editor} receives input events`,!written.failed&&written.value.status==='input_sent');
   await new Promise(resolve=>setTimeout(resolve,400));
@@ -84,7 +84,7 @@ try{
   let accepted=false;
   for(let attempt=0;attempt<20;attempt++){const content=(await readFile(file,'utf8')).replace(/^\uFEFF/,'').replace(/\r\n/g,'\n');if(content===prefix+secret||content===prefix+secret+'\n'){accepted=true;break;}await new Promise(resolve=>setTimeout(resolve,100));}
   check(`Independent saved ${editor} file confirms exact inserted value and preserved prefix`,accepted);
-  check(`Actual ${editor} target cannot be replayed`,(await call('write_credential',{...args,target:{type:'input',targetId:captured.value.targetId}})).value.status==='target_unavailable');
+  check(`Actual ${editor} target cannot be replayed`,(await call('write_credential',{...args,target:{type:'auto',targetId:captured.value.targetId}})).value.status==='target_unavailable');
   await helper('Capture',state);
   await copyFile(join(directory,editor+'.png'),resolve('docs/evidence/native-write-'+editor+'.png'));
   await helper('Close',state);states.pop();

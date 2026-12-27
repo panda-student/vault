@@ -99,6 +99,37 @@ try{
  check('command-needs-a-credential-entry-or-a-handle',noCredential.failed&&noCredential.value.code==='INVALID_INPUT'&&noCredential.value.details?.some(d=>d.field==='command'));
  const bare=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e',''],env:{T:'{{password}}',U:tokenOf(apiMeta)}}});
  check('short-placeholder-needs-the-credential-entry',bare.failed&&bare.value.code==='INVALID_INPUT'&&bare.value.details?.some(d=>d.field==='placeholder'));
+ // One spelling for every target: auto and file take the same handle as value; entry fields have no group.
+ const localMeta=(await call('get_entries',{id:local.id})).value;
+ const valuePath=join(root,'value-account.txt');
+ const byValue=await call('write_credential',{value:siteMeta.groups[1].handles.account,target:{type:'file',path:valuePath}});
+ check('value-handle-writes-a-non-secret-field',!byValue.failed&&(await readFile(valuePath,'utf8'))==='test');
+ for(const [field,path] of [[siteMeta.groups[1].handles.token,'value-token.txt'],[siteMeta.groups[0].handles.basic,'value-basic.txt']]){
+  const secretFile=await call('write_credential',{value:field,target:{type:'file',path:join(root,path)}});
+  check(`value-handle-never-writes-a-secret-to-file:${path}`,secretFile.failed&&secretFile.value.code==='SECRET_FILE_WRITE_FORBIDDEN');
+ }
+ for(const [handle,name,expected] of [[`{{vault:${local.id}.host}}`,'host','127.0.0.1'],[`{{vault:${local.id}.port}}`,'port','6379'],[`{{vault:${local.id}.database_name}}`,'name','0']]){
+  const path=join(root,`entry-${name}.txt`);
+  const entryField=await call('write_credential',{value:handle,target:{type:'file',path}});
+  check(`entry-field-handle-has-no-group:${name}`,!entryField.failed&&(await readFile(path,'utf8'))===expected);
+ }
+ const basicRun=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','console.log(process.env.A===Buffer.from("prod:"+process.argv[1]).toString("base64")?"same":"differ")',siteMeta.groups[0].handles.password],env:{A:siteMeta.groups[0].handles.basic}}});
+ check('basic-handle-is-the-base64-of-account-and-secret',!basicRun.failed&&basicRun.value.stdout.trim()==='same');
+ const service=apiMeta.services.at(-1);
+ const serviceRun=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','console.log(process.env.A)'],env:{A:`{{vault:${api.id}.${service.id}.service_url}}`}}});
+ check('service-url-handle-names-an-api-address',!serviceRun.failed&&serviceRun.value.stdout.trim()===service.url);
+ const anyService=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e',''],env:{A:`{{vault:${api.id}.service_url}}`}}});
+ check('service-url-handle-needs-the-address-when-there-are-several',apiMeta.services.length>1&&anyService.failed&&anyService.value.code==='SERVICE_REQUIRED');
+ const both=await call('write_credential',{value:siteMeta.groups[1].handles.token,credentialId:site.id,field:'token',target:{type:'file',path:join(root,'both.txt')}});
+ check('value-and-reference-are-never-mixed',both.failed&&both.value.code==='INVALID_INPUT'&&both.value.details?.some(d=>d.field==='value'));
+ const groupless=await call('write_credential',{value:`{{vault:${site.id}.password}}`,target:{type:'file',path:join(root,'groupless.txt')}});
+ check('a-groups-field-is-not-named-without-its-group',groupless.failed&&groupless.value.code==='INVALID_INPUT'&&groupless.value.details?.some(d=>d.field==='value'));
+ for(const [type,target] of [['browser',{port:9222,selector:'input[type=password]'}],['input',{targetId:'unused'}]]){
+  const old=await call('write_credential',{value:siteMeta.groups[1].handles.token,target:{type,...target}});
+  check(`old-${type}-target-is-refused`,old.failed&&old.value.code==='INVALID_INPUT');
+ }
+ const captured=await call('write_credential',{value:siteMeta.groups[1].handles.token,target:{type:'auto',targetId:'invalid'}});
+ check('auto-with-a-captured-target-refuses-an-unknown-target',!captured.failed&&captured.value.status==='target_unavailable');
  // Encoding slips a model commonly makes are repaired instead of rejected.
  const slipped=await call('update_entries',{items:JSON.stringify([{id:site.id,expectedRevision:String(siteMeta.revision),title:null,groups:{id:siteMeta.groups[0].id,environment:'正式'}}])});
  check('stringified-and-null-arguments-repaired',!slipped.failed);

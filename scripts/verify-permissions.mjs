@@ -37,7 +37,7 @@ try {
   ['create',['create_entries'],[['create_entries',{kind:'password',title:'denied',url:'https://permission.invalid',secret}]]],
   ['update',['update_entries'],[['update_entries',{id,expectedRevision:revision,title:'denied'}]]],
   ['delete',['delete_entries'],[['delete_entries',{id,expectedRevision:revision}]]],
-  ['fillInput',['capture_fill_target'],[['capture_fill_target',{}],['write_credential',{credentialId:id,field:'secret',target:{type:'input',targetId:'invalid'}}],['write_credential',{credentialId:id,field:'secret',target:{type:'command',command:[process.execPath,'-e','']}}]]],
+  ['fillInput',['capture_fill_target'],[['capture_fill_target',{}],['write_credential',{credentialId:id,field:'secret',target:{type:'auto',targetId:'invalid'}}],['write_credential',{credentialId:id,field:'secret',target:{type:'command',command:[process.execPath,'-e','']}}]]],
   ['writeFile',['export_entries'],[['write_credential',{credentialId:id,field:'url',target:{type:'file',path:join(root,'denied.txt')}}]]],
  ];
  for(const [key,hidden,calls] of scenarios){
@@ -51,7 +51,7 @@ try {
    check('secret-never-written-to-file',forbidden.failed&&forbidden.value.code==='SECRET_FILE_WRITE_FORBIDDEN');
   }
   if(key==='writeFile'){
-   const result=await call('write_credential',{credentialId:id,field:'secret',target:{type:'input',targetId:'invalid'}});
+   const result=await call('write_credential',{credentialId:id,field:'secret',target:{type:'auto',targetId:'invalid'}});
    check('file-denial-does-not-disable-window',!result.failed&&result.value.status==='target_unavailable');
   }
   await policy();check(`same-connection-restores:${key}`,(await names()).length===12);

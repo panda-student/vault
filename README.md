@@ -76,17 +76,23 @@ Windows 便携凭据管理器：本地加密保存，人工直接编辑，AI 按
 
 `export_entries` 只能导出加密 JSON，沿用 `write_file` 权限，并要求桌面程序在线。调用后桌面会弹出本应用口令框；用户设置口令后文件写入数据目录的 `exports`，工具结果只包含状态与数量，不包含口令、路径或明文。2 分钟内未确认即取消。
 
-填写字段包括 `password`、`token`、`account`、`environment`、`secret`（密码，没有密码时取 Token）、`url`、`service_url`、`host`、`port`、`database_name`、`database_type`。条目有多组凭据时须指定 `groupId`，多个服务地址时须指定 `serviceId`。
+所有目标用同一种方式指名要写入的值：句柄 `{{vault:<条目id>.<组id>.<字段>}}`。`search_entries` / `get_entries` 在每组凭据下返回 `handles`，字段为 `password`、`token`、`secret`（密码，没有密码时取 Token）、`basic`（`账号:密钥` 的 base64）或 `account`，只列出该组实际有的。条目自己的字段不带组：`{{vault:<条目id>.url}}`、`host`、`port`、`database_name`、`database_type`；API 地址写 `{{vault:<条目id>.<serviceId>.service_url}}`。句柄只是引用，不含密钥；密钥始终由本程序注入，每个句柄指向的条目都按对应权限逐个检查。
 
-`command` 目标由本程序运行指定的程序，在参数、环境变量值和标准输入里替换占位符。可以直接写句柄：`search_entries` / `get_entries` 在每组凭据下返回 `handles`，形如 `{{vault:<条目id>.<组id>.token}}`，字段为 `password`、`token`、`secret`、`basic` 或 `account`，只列出该组实际有的。句柄自带条目和凭据组，不用再传 `credentialId`、`field`、`groupId`，一条命令可以混用多个条目的凭据，每个句柄指向的条目都按「注入填写」权限逐个检查。不带句柄时仍用 `{{password}}`、`{{token}}`、`{{secret}}`、`{{account}}` 等短占位符，指向 `credentialId` 的那一组。句柄只是引用，不含密钥；密钥始终由本程序注入，程序输出中出现的密钥一律打码。
+`write_credential` 有三种目标：
 
-文件写入默认仅新建，支持一个 `{{credential}}` 占位符；`replace` 模式仅替换现有 UTF-8 文件中的一个明确占位符，保留周围内容。窗口填写先聚焦、捕获再写入，不自动导航、提交或按 Enter。`input_sent` 仅表示输入事件已发送。 浏览器建议先按窗口标题和输入框的可访问名称定位，不能只依赖网页 DOM 焦点。例如：
+- `auto`：填写一个输入框。`value` 传句柄，再说明输入框在哪：网页 `port` + `selector`，控制台 `processId` 或 `windowTitle`，桌面 / 浏览器字段 `windowTitle`/`processId` + `fieldName`，或 `capture_fill_target` 返回的 `targetId`。本程序自己挑方法并逐个回退，结果显示实际使用的方法和不适用的尝试；控制台不是在等这个密码时拒绝，而不是乱输。
+- `command`：由本程序运行指定的程序，参数、环境变量值和标准输入里的句柄被替换，一条命令可以混用多个条目的凭据。程序输出中出现的密钥一律打码；git、ssh、sudo 的密码提示由本程序按凭据所属主机代答。
+- `file`：把一个非密钥字段写入本地文件，`value` 传句柄。默认仅新建，支持一个 `{{credential}}` 占位符；`replace` 模式仅替换现有 UTF-8 文件中的一个明确占位符，保留周围内容。`password`、`token`、`secret`、`basic` 不写入文件（`SECRET_FILE_WRITE_FORBIDDEN`）。
+
+旧的引用式写法仍然等价，两种写法不能混用：用 `credentialId` + `field`（多组时加 `groupId`，多个服务地址时加 `serviceId`）代替 `value`；`command` 里用 `{{password}}`、`{{token}}`、`{{secret}}`、`{{account}}`、`{{credential}}`、`{{basic}}` 短占位符，指向 `credentialId` 的那一组。
+
+窗口填写先聚焦、再写入，不自动导航、提交或按 Enter。`input_sent` 仅表示输入事件已发送。浏览器建议先按窗口标题和输入框的可访问名称定位，不能只依赖网页 DOM 焦点。例如：
 
 ```json
 {"windowTitle":"登录页标题","fieldName":"密码","expectedPassword":true}
 ```
 
-将以上参数传给 `capture_fill_target`，再用返回的 `targetId` 调用 `write_credential`。可选 `processId` 用于缩小窗口范围。定位要求窗口和字段唯一、控件可编辑；密码类型不符、只读、重名或填写前焦点变化时拒绝操作。名称来自网页的 label / aria-label；没有可访问名称的自定义控件仍需手动取得原生焦点。程序不读取输入框内容，不自动清空或提交。Windows 拒绝后台窗口获得前台焦点时会返回 `focus_unavailable`；激活目标窗口后再重试。
+将以上参数传给 `capture_fill_target`，再用返回的 `targetId` 作为 `auto` 目标的 `targetId` 调用 `write_credential`。可选 `processId` 用于缩小窗口范围。定位要求窗口和字段唯一、控件可编辑；密码类型不符、只读、重名或填写前焦点变化时拒绝操作。名称来自网页的 label / aria-label；没有可访问名称的自定义控件仍需手动取得原生焦点。程序不读取输入框内容，不自动清空或提交。Windows 拒绝后台窗口获得前台焦点时会返回 `focus_unavailable`；激活目标窗口后再重试。
 
 ## 远程同步
 
