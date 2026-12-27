@@ -47,8 +47,8 @@ Windows 便携凭据管理器：本地加密保存，人工直接编辑，AI 按
 | 工具 | 用途 |
 | --- | --- |
 | `get_mcp_config` | 获取当前程序与数据目录的连接配置 |
-| `search_entries` | 查询受控元数据，可按关键词、类型、标签筛选 |
-| `get_entries` | 获取受控元数据，不返回密钥或备注 |
+| `search_entries` | 查询受控元数据，可按关键词、类型、标签筛选；每组凭据附带句柄 |
+| `get_entries` | 获取受控元数据，不返回密钥或备注；每组凭据附带句柄 |
 | `create_entries` | 批量创建条目；一个条目可含多组凭据 |
 | `update_entries` | 按版本部分更新，批量原子提交 |
 | `delete_entries` | 按版本移入垃圾桶，批量原子提交 |
@@ -56,7 +56,7 @@ Windows 便携凭据管理器：本地加密保存，人工直接编辑，AI 按
 | `pin_entries` | 按版本设置单条凭据的置顶状态 |
 | `organize` | 新增、重命名或删除标签 |
 | `capture_fill_target` | 按窗口和输入框名称定位，或捕获当前原生焦点；30 秒内单次使用 |
-| `write_credential` | 在本地使用凭据引用，填写目标或写入文件 |
+| `write_credential` | 在本地使用凭据引用或句柄，填写目标、运行程序或写入文件 |
 | `export_entries` | 请求桌面端加密导出；口令由用户在桌面弹窗输入，AI 只得到状态与数量 |
 | `get_settings` | 读取全部设置：托盘、开机启动、MCP 默认 / 标签 / 单条权限规则、版本、数据目录与同步状态 |
 | `update_settings` | 修改非权限设置（`closeToTray`、`startupEnabled`、`sync`），整体生效或整体回滚 |
@@ -77,6 +77,8 @@ Windows 便携凭据管理器：本地加密保存，人工直接编辑，AI 按
 `export_entries` 只能导出加密 JSON，沿用 `write_file` 权限，并要求桌面程序在线。调用后桌面会弹出本应用口令框；用户设置口令后文件写入数据目录的 `exports`，工具结果只包含状态与数量，不包含口令、路径或明文。2 分钟内未确认即取消。
 
 填写字段包括 `password`、`token`、`account`、`environment`、`secret`（密码，没有密码时取 Token）、`url`、`service_url`、`host`、`port`、`database_name`、`database_type`。条目有多组凭据时须指定 `groupId`，多个服务地址时须指定 `serviceId`。
+
+`command` 目标由本程序运行指定的程序，在参数、环境变量值和标准输入里替换占位符。可以直接写句柄：`search_entries` / `get_entries` 在每组凭据下返回 `handles`，形如 `{{vault:<条目id>.<组id>.token}}`，字段为 `password`、`token`、`secret`、`basic` 或 `account`，只列出该组实际有的。句柄自带条目和凭据组，不用再传 `credentialId`、`field`、`groupId`，一条命令可以混用多个条目的凭据，每个句柄指向的条目都按「注入填写」权限逐个检查。不带句柄时仍用 `{{password}}`、`{{token}}`、`{{secret}}`、`{{account}}` 等短占位符，指向 `credentialId` 的那一组。句柄只是引用，不含密钥；密钥始终由本程序注入，程序输出中出现的密钥一律打码。
 
 文件写入默认仅新建，支持一个 `{{credential}}` 占位符；`replace` 模式仅替换现有 UTF-8 文件中的一个明确占位符，保留周围内容。窗口填写先聚焦、捕获再写入，不自动导航、提交或按 Enter。`input_sent` 仅表示输入事件已发送。 浏览器建议先按窗口标题和输入框的可访问名称定位，不能只依赖网页 DOM 焦点。例如：
 

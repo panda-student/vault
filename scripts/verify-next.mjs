@@ -84,6 +84,21 @@ try{
  check('group-token-never-written-to-file',groupToken.failed&&groupToken.value.code==='SECRET_FILE_WRITE_FORBIDDEN');
  const groupRun=await call('write_credential',{credentialId:site.id,groupId:siteMeta.groups[1].id,field:'token',target:{type:'command',command:[process.execPath,'-e','console.log(process.env.T==="FAKE_GROUP_TOKEN_ONLY"?"ok "+process.env.T:"wrong")'],env:{T:'{{token}}'}}});
  check('group-token-injected-by-vault-only',!groupRun.failed&&groupRun.value.stdout.trim()==='ok ***'&&!JSON.stringify(groupRun.value).includes('FAKE_GROUP_TOKEN_ONLY'));
+ // A handle names one credential in full; metadata lists it, so a command needs no credentialId and mixes entries.
+ const apiMeta=(await call('get_entries',{id:api.id})).value;
+ const tokenOf=meta=>meta.groups.find(g=>g.hasToken).handles.token;
+ check('metadata-lists-handles-per-group',tokenOf(apiMeta)===`{{vault:${api.id}.${apiMeta.groups.find(g=>g.hasToken).id}.token}}`&&siteMeta.groups[1].handles.token===`{{vault:${site.id}.${siteMeta.groups[1].id}.token}}`&&siteMeta.groups[0].handles.password===`{{vault:${site.id}.${siteMeta.groups[0].id}.password}}`&&siteMeta.groups[0].handles.token===undefined&&typeof siteMeta.groups[1].handles.basic==='string');
+ const compare=[process.execPath,'-e','console.log(process.env.A===process.argv[1]?"same":"differ")'];
+ const asApi=await call('write_credential',{credentialId:api.id,field:'secret',target:{type:'command',command:[...compare,'{{secret}}'],env:{A:tokenOf(apiMeta)}}});
+ check('handle-resolves-the-same-value-as-the-short-name',!asApi.failed&&asApi.value.stdout.trim()==='same');
+ const asSite=await call('write_credential',{credentialId:site.id,groupId:siteMeta.groups[1].id,field:'token',target:{type:'command',command:[...compare,'{{token}}'],env:{A:siteMeta.groups[1].handles.token}}});
+ check('handle-names-its-own-group',!asSite.failed&&asSite.value.stdout.trim()==='same');
+ const mixed=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','const a=process.env.A,b=process.env.B;console.log(a&&b&&a!==b?"two-distinct-values":"unexpected")'],env:{A:tokenOf(apiMeta),B:siteMeta.groups[1].handles.token}}});
+ check('command-mixes-handles-of-several-entries',!mixed.failed&&mixed.value.stdout.trim()==='two-distinct-values'&&!JSON.stringify(mixed.value).includes('FAKE_GROUP_TOKEN_ONLY'));
+ const noCredential=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e','']}});
+ check('command-needs-a-credential-entry-or-a-handle',noCredential.failed&&noCredential.value.code==='INVALID_INPUT'&&noCredential.value.details?.some(d=>d.field==='command'));
+ const bare=await call('write_credential',{target:{type:'command',command:[process.execPath,'-e',''],env:{T:'{{password}}',U:tokenOf(apiMeta)}}});
+ check('short-placeholder-needs-the-credential-entry',bare.failed&&bare.value.code==='INVALID_INPUT'&&bare.value.details?.some(d=>d.field==='placeholder'));
  // Encoding slips a model commonly makes are repaired instead of rejected.
  const slipped=await call('update_entries',{items:JSON.stringify([{id:site.id,expectedRevision:String(siteMeta.revision),title:null,groups:{id:siteMeta.groups[0].id,environment:'正式'}}])});
  check('stringified-and-null-arguments-repaired',!slipped.failed);

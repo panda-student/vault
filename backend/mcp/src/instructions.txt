@@ -22,11 +22,16 @@ the id, delete groups with removeGroups.
 Passwords and tokens are put in only by vault itself, with write_credential; they
 never reach you. Ask vault to put the value wherever the work needs it:
 - A program or script, whatever the tool: target.type=command. Give the command,
-  and write placeholders such as {{password}}, {{token}} or {{secret}} in its
-  arguments, in env values (e.g. {"QQ_AUTH": "{{secret}}"}) or in stdin. vault runs
-  it, waits and returns exitCode, stdout and stderr with the values masked. git, ssh
-  and sudo password prompts of that program are answered by vault itself when they
-  name the entry's own host.
+  and write placeholders in its arguments, in env values (e.g. {"QQ_AUTH":
+  "{{secret}}"}) or in stdin. A handle names one credential in full,
+  {{vault:<entryId>.<groupId>.<field>}} (password, token, secret, basic or
+  account); search and get list the handles of every group, so copy them into the
+  command and leave credentialId, field and groupId out. One command may mix
+  handles of several entries. The short names {{password}}, {{token}}, {{secret}}
+  and {{account}} refer to the entry of credentialId instead. vault runs the
+  program, waits and returns exitCode, stdout and stderr with the values masked.
+  git, ssh and sudo password prompts of that program are answered by vault itself
+  when they name the host of the credential used.
 - Any field the user asks you to fill: target.type=auto. Say where it is and vault
   picks the method and falls back on its own: port+selector for a web page,
   processId (or windowTitle) alone for a console waiting for a password,
