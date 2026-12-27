@@ -162,11 +162,11 @@ mod tests {
         );
         let repaired = repair_arguments(
             &schema("write_credential"),
-            json!({"credentialId":"e1","field":"Password","groupId":null,"target":"{\"type\":\"file\",\"path\":\"C:\\\\a.txt\"}"}),
+            json!({"value":"{{vault:e1.g.password}}","target":"{\"type\":\"file\",\"path\":\"C:\\\\a.txt\"}"}),
         );
         assert_eq!(
             repaired,
-            json!({"credentialId":"e1","field":"password","target":{"type":"file","path":"C:\\a.txt"}})
+            json!({"value":"{{vault:e1.g.password}}","target":{"type":"file","path":"C:\\a.txt"}})
         );
     }
 

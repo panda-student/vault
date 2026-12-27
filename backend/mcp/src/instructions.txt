@@ -26,8 +26,8 @@ search and get list the handles of every group. Ask vault to put the value
 wherever the work needs it:
 - A program or script, whatever the tool: target.type=command. Give the command,
   and write handles in its arguments, in env values (e.g. {"QQ_AUTH":
-  "{{vault:<entryId>.<groupId>.secret}}"}) or in stdin; leave credentialId, field
-  and groupId out. One command may mix handles of several entries. Fields of the
+  "{{vault:<entryId>.<groupId>.secret}}"}) or in stdin. One command may mix
+  handles of several entries. Fields of the
   entry itself have no group: {{vault:<entryId>.url}}, host, port. vault runs the
   program, waits and returns exitCode, stdout and stderr with the values masked.
   git, ssh and sudo password prompts of that program are answered by vault itself
@@ -44,10 +44,6 @@ wherever the work needs it:
 - A non-secret field (account, url, host, port, ...) into a local file:
   target.type=file with value = the handle. password, token, secret and basic are
   refused there.
-The reference spelling still means the same values: credentialId with field (and
-groupId, serviceId) instead of value, and in a command the short names
-{{password}}, {{token}}, {{secret}}, {{account}}, {{credential}} and {{basic}}
-for the entry of credentialId.
 
 capture_fill_target is needed only for a native field without an accessible name:
 empty arguments take the current native caret (DOM focus alone is insufficient);

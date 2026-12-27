@@ -321,18 +321,10 @@ pub(super) fn tools() -> Vec<Tool> {
         annotate(
             tool(
                 "write_credential",
-                "Put a stored value where the caller asks; vault itself injects it and the plaintext is never returned. Every value is named by a handle such as {{vault:<entryId>.<groupId>.password}}; search_entries and get_entries list the handles of every group. target.type=command runs the program with placeholders in its arguments, env values and stdin replaced, waits for it (timeoutSeconds) and returns exitCode, stdout, stderr, timedOut and truncated with every injected value masked as ***; it also answers git, ssh and sudo password prompts of the program for the host of the credential used. target.type=auto fills one field, named by value: say where the field is and vault picks the method and falls back by itself, a web page (port + selector), a console waiting for a password (processId or windowTitle), a named desktop or browser field (windowTitle/processId + fieldName), then keystrokes into a field capture_fill_target captured (targetId); the result names the method used and the attempts that did not apply, and a console that is not waiting for this password is refused rather than typed into. target.type=file writes a non-secret field to an absolute path: mode=create makes a new UTF-8 file, optionally from a template with exactly one {{credential}} marker; mode=replace replaces exactly one marker in an existing UTF-8 file. password, token, secret and basic are never written to files (SECRET_FILE_WRITE_FORBIDDEN): run the program that needs them with target.type=command instead.",
+                "Put a stored value where the caller asks; vault itself injects it and the plaintext is never returned. Every value is named by a handle such as {{vault:<entryId>.<groupId>.password}}; search_entries and get_entries list the handles of every group. target.type=command runs the program with placeholders in its arguments, env values and stdin replaced, waits for it (timeoutSeconds) and returns exitCode, stdout, stderr, timedOut and truncated with every injected value masked as ***; it also answers git, ssh and sudo password prompts of the program for the host of the credential used. target.type=auto fills one field, named by value: say where the field is and vault picks the method and falls back by itself, a web page (port + selector), a console waiting for a password (processId or windowTitle), a named desktop or browser field (windowTitle/processId + fieldName), then keystrokes into a field capture_fill_target captured (targetId); the result names the method used and the attempts that did not apply, and a console that is not waiting for this password is refused rather than typed into. target.type=file writes a non-secret field to an absolute path: mode=create makes a new UTF-8 file, optionally from a template with exactly one {{value}} marker; mode=replace replaces exactly one marker in an existing UTF-8 file. password, token, secret and basic are never written to files (SECRET_FILE_WRITE_FORBIDDEN): run the program that needs them with target.type=command instead.",
                 object(
                     json!({
-                        "value": text("A handle: the value that target.type=auto or file writes, exactly as search_entries listed it, e.g. {{vault:<entryId>.<groupId>.password}} (fields: password, token, secret = the password, or else the token; basic = base64 of account:secret; account). Fields of the entry itself have no group: {{vault:<entryId>.url}}, {{vault:<entryId>.host}}, {{vault:<entryId>.port}}, {{vault:<entryId>.database_name}}, {{vault:<entryId>.database_type}}; an API address is {{vault:<entryId>.<serviceId>.service_url}}. Leave credentialId, field, groupId and serviceId out"),
-                        "credentialId": text("The reference spelling of the same value, still accepted: the entry id with field, instead of value for auto and file; in a command it binds the short names {{password}}, {{token}}, {{secret}}, {{account}}, {{credential}} and {{basic}} to that entry's group. Leave it out when a command names only handles"),
-                        "field": {
-                            "type": "string",
-                            "enum": ["password", "token", "account", "environment", "secret", "url", "service_url", "host", "port", "database_name", "database_type"],
-                            "description": "With credentialId: the value auto and file write, and what {{credential}} stands for in a command. password/token/account/environment come from one credential group; secret means the password, or the token when the group has none"
-                        },
-                        "groupId": text("With credentialId: groups[].id, required when the entry has more than one credential group. A handle carries its own"),
-                        "serviceId": text("With credentialId and field=service_url: services[].id when the entry has several addresses"),
+                        "value": text("A handle: the value that target.type=auto or file writes, exactly as search_entries or get_entries listed it under the group's handles, e.g. {{vault:<entryId>.<groupId>.password}} (fields: password, token, secret = the password, or else the token; basic = base64 of account:secret; account). Fields of the entry itself have no group: {{vault:<entryId>.url}}, {{vault:<entryId>.host}}, {{vault:<entryId>.port}}, {{vault:<entryId>.database_name}}, {{vault:<entryId>.database_type}}; an API address is {{vault:<entryId>.<serviceId>.service_url}}. Required for auto and file; a command names its values in its own text"),
                         "target": object(json!({
                             "type": {"type": "string", "enum": ["auto", "command", "file"], "description": "Where the value goes"},
                             "windowTitle": {"type": "string", "maxLength": 512, "description": "For type=auto: literal substring of the window title"},
@@ -343,15 +335,15 @@ pub(super) fn tools() -> Vec<Tool> {
                             "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "For type=auto: the browser's --remote-debugging-port on this computer"},
                             "selector": {"type": "string", "maxLength": 1024, "description": "For type=auto with port: CSS selector of the input field, e.g. input[type=password]"},
                             "targetId": text("For type=auto: with port, the page id from http://127.0.0.1:<port>/json/list when several pages are open; without port, the id capture_fill_target returned, for keystrokes into that field"),
-                            "command": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"type": "string"}, "description": "For type=command: program and its arguments, e.g. [\"python\", \"qqmail.py\", \"check\"]. Arguments, env values and stdin may hold handles, the short names and a filter after a pipe: |json escapes for use inside a JSON string (write the quotes yourself), |url percent-encodes, |base64 encodes"},
+                            "command": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"type": "string"}, "description": "For type=command: program and its arguments, e.g. [\"python\", \"qqmail.py\", \"check\"]. Arguments, env values and stdin may hold handles and a filter after a pipe: |json escapes for use inside a JSON string (write the quotes yourself), |url percent-encodes, |base64 encodes"},
                             "cwd": text("For type=command: absolute working directory; the vault process's own when omitted"),
-                            "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "For type=command: extra environment variables; values may hold placeholders, e.g. {\"QQ_AUTH\": \"{{secret}}\"}"},
+                            "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "For type=command: extra environment variables; values may hold handles, e.g. {\"QQ_AUTH\": \"{{vault:<entryId>.<groupId>.secret}}\"}"},
                             "stdin": text("For type=command: text written to the program's standard input; may hold placeholders"),
                             "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 600, "description": "For type=command: 120 when omitted; the program is stopped after that. Meanwhile vault answers git, ssh and sudo password prompts of the program, only for the host of the credential used"},
                             "path": text("For type=file: absolute destination path"),
                             "mode": {"type": "string", "enum": ["create", "replace"], "description": "For type=file; create when omitted"},
-                            "template": text("For type=file with mode=create; default {{credential}}"),
-                            "placeholder": text("For type=file: marker that must occur exactly once; default {{credential}}")
+                            "template": text("For type=file with mode=create; default {{value}}"),
+                            "placeholder": text("For type=file: the marker the value replaces, exactly once; default {{value}}")
                         }), &["type"])
                     }),
                     &["target"],
@@ -488,6 +480,15 @@ mod tests {
             schema["properties"]["target"]["properties"]["type"]["enum"],
             json!(["auto", "command", "file"])
         );
+        // 值只由句柄指名：没有 credentialId、field 一类参数。
+        let mut names: Vec<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["target", "value"]);
         let value = schema["properties"]["value"]["description"]
             .as_str()
             .unwrap();
