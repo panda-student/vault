@@ -71,9 +71,10 @@ get_settings, update_settings and sync_now need the settings permission, which i
 by default.
 
 Remote sync keeps one encrypted file at a folder, WebDAV server or private GitHub
-repository and merges it with other computers. Reference a WebDAV password or GitHub
-token by the id of a vault entry that holds it; never ask the user to paste it. A new
-sync target waits for the desktop user to confirm and type the sync passphrase; the AI
+repository and merges it with other computers. A WebDAV target names a stored password
+and a GitHub target a stored token by handle, taken from the group's handles that
+search_entries or get_entries list; never ask the user to paste one. A new sync target
+waits for the desktop user to confirm and type the sync passphrase; the AI
 never sees the passphrase. Entries changed on two computers wait for the desktop user
 to choose; sync_now only reports how many.
 

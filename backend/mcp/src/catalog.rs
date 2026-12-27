@@ -25,17 +25,6 @@ fn object(properties: Value, required: &[&str]) -> Value {
 /// Remote sync settings. One flat target shape with `kind` instead of a union,
 /// so every client keeps the constraints.
 fn sync_patch() -> Value {
-    let credential = |description: &str| {
-        let mut reference = object(
-            json!({
-                "credentialId": text("Id of a vault entry from search_entries; its secret is used locally and never returned"),
-                "groupId": text("groups[].id; required when the entry has more than one credential group")
-            }),
-            &["credentialId"],
-        );
-        reference["description"] = json!(description);
-        reference
-    };
     let mut sync = object(
         json!({
             "enabled": {"type": "boolean", "description": "false stops syncing (nothing is deleted locally or remotely); pass it alone"},
@@ -48,11 +37,11 @@ fn sync_patch() -> Value {
                     },
                     "directory": text("kind=folder: absolute folder path"),
                     "url": text("kind=webdav: https base URL of the WebDAV folder, without credentials"),
-                    "credential": credential("kind=webdav: entry whose group holds the account and password"),
+                    "credential": text("kind=webdav: a handle exactly as search_entries or get_entries listed it under the group's handles, e.g. {{vault:<entryId>.<groupId>.password}}; the password of that group is used with its account and is read locally on every sync, never returned"),
                     "owner": text("kind=github: user or organization that owns the repository"),
                     "repo": text("kind=github: repository name; it must be private"),
                     "branch": text("kind=github: branch; the repository's default branch when omitted"),
-                    "token": credential("kind=github: entry whose group holds a token with contents read/write (and administration to create the repository)"),
+                    "token": text("kind=github: a handle exactly as search_entries or get_entries listed it under the group's handles, e.g. {{vault:<entryId>.<groupId>.token}}; the token needs contents read/write (administration to create the repository) and is read locally on every sync, never returned"),
                     "path": text("File path inside the target; vault/vault-sync.vaultsync when omitted. Only this one file is ever read or written")
                 }),
                 &["kind"],

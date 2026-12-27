@@ -33,7 +33,7 @@
 | filling.capture / write | 一次性目标捕获、本地窗口或文件填写 |
 | transfer.export / inspect / import / pending / respond | 桌面导入导出、文件预检与 MCP 导出确认；导入整批回滚 |
 | transfer.mcpExport | MCP 请求加密导出；桌面在线输入口令，只返回状态与数量 |
-| sync.status / credentials / configure / test / run / resolve / disable / pending / respond | 桌面远程同步：状态、可引用凭据、设置与测试、立即同步、冲突处理、停用、AI 设置请求的确认 |
+| sync.status / credentials / configure / test / run / resolve / disable / pending / respond | 桌面远程同步：状态、可选凭据（每组带句柄）、设置与测试、立即同步、冲突处理、停用、AI 设置请求的确认 |
 | sync.mcpRun | MCP 立即同步一次；返回不含冲突明细和凭据名的状态 |
 
 MCP 使用 SDK 原生 JSON-RPC 协议。15 个工具映射到相同业务分发器，不额外包装一层自定义 MCP 协议。`Caller` 永不从 JSON 解析，MCP 无法调用权限修改、原文读取、永久删除或更新操作。接口授权后才进入业务；事务内再次核对最新策略和对象版本。秘密原文只在本地填写路径中解析，MCP 出口仍过滤协议帧。
@@ -42,6 +42,6 @@ MCP 使用 SDK 原生 JSON-RPC 协议。15 个工具映射到相同业务分发�
 
 `transfer.export`、`transfer.inspect`、`transfer.import`、`transfer.pending` 与 `transfer.respond` 仅桌面身份可调用。
 
-`update_settings.sync.target` 通过 `settings.mcpUpdate` 登记一个待确认的同步设置请求（与 MCP 导出共用同一套确认握手），桌面以 `sync.pending` 轮询、`sync.respond` 回答。确认之前核心不读取引用的凭据，也不连接远端；远端已有同步文件时口令必须能解开它，否则请求保持打开，用户可重填。等待上限 120 秒。除 `sync.mcpRun` 外的 `sync.*` 方法仅桌面身份可调用。同步的网络操作不持有执行门，只在读写本地库的步骤上获取，因此不会阻塞更新安装。
+`update_settings.sync.target` 通过 `settings.mcpUpdate` 登记一个待确认的同步设置请求（与 MCP 导出共用同一套确认握手），桌面以 `sync.pending` 轮询、`sync.respond` 回答。`target.credential` / `target.token` 是句柄字符串（`{{vault:<条目id>.<组id>.password|token|secret}}`，与 `write_credential` 同一种写法）：写法不对报 `INVALID_INPUT`，指名的条目、组或字段不存在报 `SYNC_CREDENTIAL_MISSING`，两种情况都不连接远端。0.6.9 及更早保存的目标（`credential` / `token` 为 `{credentialId, groupId}`）由后端启动时的 `upgrade_sync_settings` 转成句柄，按旧解析规则选字段：WebDAV 取 password，GitHub 有 token 取 token、否则取 password；更新后首次启动在健康握手通过后执行。确认之前核心不读取句柄指名的密码或 Token，也不连接远端；远端已有同步文件时口令必须能解开它，否则请求保持打开，用户可重填。等待上限 120 秒。除 `sync.mcpRun` 外的 `sync.*` 方法仅桌面身份可调用。同步的网络操作不持有执行门，只在读写本地库的步骤上获取，因此不会阻塞更新安装。
 
 Tauri 壳的 smoke_* / finish_smoke 是测试钩子，要求显式 --smoke-test 和隔离 --data-dir；不属于业务 JSON-RPC 或 MCP 工具。

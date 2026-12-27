@@ -81,6 +81,21 @@ try {
  await objectPolicy({mcpTagRules:{},mcpEntryRules:{},mcpAccess:true});
  const spoof=await call('create_entries',{kind:'password',title:'spoof',url:'https://permission.invalid',secret,caller:'desktop'});check('caller-payload-cannot-forge-identity',spoof.failed&&spoof.value.code==='INVALID_INPUT');
  const offline=await call('export_entries',{});check('export-requires-online-desktop',offline.failed&&offline.value.code==='DESKTOP_OFFLINE');
+ // A sync target names its secret by a handle, the spelling a write uses.
+ await policy({settings:true});
+ const listed=(await client.listTools()).tools,sync=listed.find(tool=>tool.name==='update_settings')?.inputSchema.properties.sync;
+ check('sync-target-takes-a-handle',sync?.properties.target.properties.credential.type==='string'&&sync.properties.target.properties.token.type==='string'&&!JSON.stringify(listed).includes('credentialId'));
+ for(const [named,token] of [['retired short name','{{token}}'],['entry id alone',id],['entry and group reference',{credentialId:id,groupId:group}]]){
+  const result=await call('update_settings',{sync:{target:{kind:'github',owner:'o',repo:'r',token}}});
+  check(`sync-refuses:${named}`,result.failed&&result.value.code==='INVALID_INPUT');
+ }
+ const retired=await call('update_settings',{sync:{target:{kind:'webdav',url:'https://dav.invalid','credential':'{{token}}'}}});
+ check('sync-names-the-field-to-correct',retired.value.details?.[0]?.field==='credential');
+ const waiting=await call('update_settings',{sync:{target:{kind:'github',owner:'o',repo:'r',token:secretHandle}}});
+ check('sync-well-formed-handle-waits-for-desktop',waiting.failed&&waiting.value.code==='DESKTOP_OFFLINE');
+ const untouched=(await call('get_settings',{})).value.sync;
+ check('sync-refusals-change-nothing',untouched.configured===false&&untouched.target===undefined&&untouched.credentialName===undefined);
+ await policy();
  check('all-output-excludes-protected-plaintext-and-base64',outputs.every(text=>!text.includes(secret)&&!text.includes(Buffer.from(secret).toString('base64'))));
  report.passed=true;
 } catch(error){report.error=String(error);process.exitCode=1;console.error(report.error);}
