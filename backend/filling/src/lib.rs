@@ -7,6 +7,7 @@ mod command;
 mod inject;
 #[cfg(test)]
 mod tests;
+mod value;
 mod write;
 use vault_contracts::write::WriteArgs;
 #[derive(Default)]

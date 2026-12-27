@@ -238,7 +238,7 @@ impl PermissionService {
                 }
                 Ok(())
             }
-            // Every entry the write uses: the one of `credentialId` and each one its handles name.
+            // Every entry the write names, by handle or by the reference spelling.
             Operation::Write(args) => {
                 for id in args.entries() {
                     let e = storage.summary(&id)?;

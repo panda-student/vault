@@ -1,11 +1,12 @@
 use crate::inject::{Injector, Target};
+use crate::value::value_of;
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
 };
 use vault_contracts::ports::system::SystemPlatform;
-use vault_contracts::write::{Destination, FileMode, SECRET_FIELDS, WriteArgs};
+use vault_contracts::write::{Destination, FileMode, Selection, WriteArgs};
 use vault_contracts::{
     credentials::EntryDetail,
     errors::{AppError, Result},
@@ -26,26 +27,22 @@ pub(crate) fn execute(
     args: WriteArgs,
 ) -> Result<Value> {
     args.validate()?;
-    // A command may use credentials of several entries, each named by a handle.
+    // Authorization checked every entry the write names before this ran.
     let referenced = args.entries();
-    let handles: Vec<(String, String)> = args
+    let primary = args.primary();
+    let handles: Vec<Selection> = args
         .handles()
-        .into_iter()
-        .map(|handle| (handle.entry_id.to_owned(), handle.group_id.to_owned()))
+        .iter()
+        .map(|handle| handle.selection())
         .collect();
-    let WriteArgs {
-        credential_id,
-        service_id,
-        group_id,
-        field,
-        target,
-    } = args;
-    // Every target but a command fills one value of `credentialId`; validate() saw to both.
-    let primary = credential_id.as_deref().zip(field.as_deref());
-    let resolve = || {
-        let (id, field) = primary.ok_or_else(AppError::invalid)?;
-        resolve_field(vault, id, field, service_id.as_deref(), group_id.as_deref())
+    // A target other than a command writes one value. A window or a page is
+    // checked before the value is read, so it is resolved only on demand.
+    let single = args.selection();
+    let resolve = || -> Result<String> {
+        let selection = single.as_ref().ok_or_else(AppError::invalid)?;
+        value_of(&vault.get(&selection.entry_id)?, selection)
     };
+    let WriteArgs { target, .. } = args;
     match target {
         Destination::Command {
             command,
@@ -58,32 +55,8 @@ pub(crate) fn execute(
             for id in &referenced {
                 entries.push(vault.get(id)?);
             }
-            // Short placeholders name the group of `credentialId`, which `entries()` lists first.
-            let has_primary = credential_id.is_some();
-            let injector = Injector::command(entries, has_primary, group_id.clone(), &handles);
-            // `{{credential}}` stands for `field`; resolved only if it is used.
-            let uses = |text: &str| text.contains("{{credential");
-            let injector = if command.iter().any(|item| uses(item))
-                || env.values().any(|value| uses(value))
-                || stdin.as_deref().is_some_and(uses)
-            {
-                match primary {
-                    Some((_, field)) => {
-                        let value = Zeroizing::new(field_of(
-                            &injector.entries()[0],
-                            field,
-                            service_id.as_deref(),
-                            group_id.as_deref(),
-                        )?);
-                        injector.with_credential(value, SECRET_FIELDS.contains(&field))
-                    }
-                    // A command of handles only has no such value; using it is
-                    // refused when the placeholder is rendered.
-                    None => injector,
-                }
-            } else {
-                injector
-            };
+            // `entries` starts with the entry of `credentialId` when there is one.
+            let injector = Injector::command(entries, primary, &handles);
             // git, ssh and sudo ask through a helper rather than reading stdin;
             // vault answers those prompts itself when they match the credential.
             let askpass = askpass_answers(injector.entries(), injector.targets())
@@ -101,18 +74,11 @@ pub(crate) fn execute(
             )
         }
         Destination::Auto(target) => {
-            let (id, _) = primary.ok_or_else(AppError::invalid)?;
-            let hosts = entry_hosts_of(vault, id)?;
+            // A prompt naming any other host than the credential's own is not answered.
+            let entry_id = &single.as_ref().ok_or_else(AppError::invalid)?.entry_id;
+            let hosts = entry_hosts(&vault.get(entry_id)?);
             crate::auto::fill(windows, target, &hosts, resolve)
         }
-        Destination::Input { target_id } => {
-            Ok(json!(windows.fill_target(&target_id, Box::new(resolve))?))
-        }
-        Destination::Browser {
-            port,
-            selector,
-            target_id,
-        } => crate::browser::fill(port, &selector, target_id.as_deref(), resolve),
         Destination::File {
             path,
             mode,
@@ -120,12 +86,15 @@ pub(crate) fn execute(
             placeholder,
         } => {
             // A password or token is only ever put in by vault itself: into a
-            // program it runs, a browser page or a captured input field. Written
-            // to a file it would be read back by whatever runs next.
-            if primary.is_some_and(|(_, field)| SECRET_FIELDS.contains(&field)) {
+            // program it runs or a field it fills. Written to a file it would
+            // be read back by whatever runs next.
+            if single
+                .as_ref()
+                .is_some_and(|selection| selection.is_secret())
+            {
                 return Err(AppError::new(
                     "SECRET_FILE_WRITE_FORBIDDEN",
-                    "密码和 token 不能写进文件。需要它的程序请用 command 目标让 vault 自己运行并注入（环境变量、参数占位符或标准输入），登录网页请用 browser 或 input 目标。",
+                    "密码和 token 不能写进文件。需要它的程序请用 command 目标让 vault 自己运行并注入（环境变量、参数占位符或标准输入），登录网页请用 auto 目标。",
                 ));
             }
             // Absolute local paths only: no shell, script, clipboard or URL transport.
@@ -156,8 +125,8 @@ pub(crate) fn execute(
             if source.len() > 4 * 1024 * 1024 || source.matches(marker).count() != 1 {
                 return Err(failed("PLACEHOLDER_MUST_OCCUR_ONCE"));
             }
-            let secret = Zeroizing::new(resolve()?);
-            let rendered = Zeroizing::new(source.replacen(marker, &secret, 1));
+            let value = Zeroizing::new(resolve()?);
+            let rendered = Zeroizing::new(source.replacen(marker, &value, 1));
             if existing {
                 // Stage alongside destination, then atomically replace; no partial
                 // original file on write failure. Remove the staging file on errors.
@@ -242,10 +211,6 @@ pub(crate) fn entry_hosts(entry: &EntryDetail) -> Vec<String> {
     hosts
 }
 
-fn entry_hosts_of(vault: &dyn CredentialReader, id: &str) -> Result<Vec<String>> {
-    Ok(entry_hosts(&vault.get(id)?))
-}
-
 /// The account and secret an askpass helper may hand out: those of the first
 /// group the command names that holds a secret, or `None` when none does.
 fn askpass_answers<'a>(
@@ -280,42 +245,4 @@ fn askpass_answers<'a>(
         });
     }
     None
-}
-
-/// Shared local resolution: no plaintext from this function is an MCP response.
-pub fn resolve_field(
-    vault: &dyn CredentialReader,
-    id: &str,
-    field: &str,
-    service_id: Option<&str>,
-    group_id: Option<&str>,
-) -> Result<String> {
-    field_of(&vault.get(id)?, field, service_id, group_id)
-}
-
-pub(crate) fn field_of(
-    entry: &EntryDetail,
-    field: &str,
-    service_id: Option<&str>,
-    group_id: Option<&str>,
-) -> Result<String> {
-    Ok(match field {
-        "account" | "environment" | "password" | "token" | "secret" => {
-            entry.group(group_id)?.field(field)?
-        }
-        "url" => entry.summary.url.clone(),
-        "service_url" => entry.summary.service(service_id)?.url.clone(),
-        "host" | "port" | "database_name" | "database_type" => {
-            let db = entry.summary.database.clone().ok_or_else(|| {
-                AppError::invalid().with("field", "只有数据库凭据有连接信息字段。")
-            })?;
-            match field {
-                "host" => db.host,
-                "port" => db.port,
-                "database_name" => db.database_name,
-                _ => db.database_type,
-            }
-        }
-        _ => return Err(AppError::invalid().with("field", "不支持的字段。")),
-    })
 }

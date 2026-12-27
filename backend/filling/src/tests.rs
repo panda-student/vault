@@ -1,8 +1,9 @@
-use super::write::resolve_field;
+use super::value::value_of;
 use vault_contracts::{
     credentials::{CredentialGroup, EntryDetail},
     errors::Result,
     ports::repository::CredentialReader,
+    write::{Handle, Selection},
 };
 
 fn group(id: &str, password: &str, token: &str) -> CredentialGroup {
@@ -15,16 +16,46 @@ fn group(id: &str, password: &str, token: &str) -> CredentialGroup {
     }
 }
 
+/// The value the reference spelling names: a group, an address and a field.
+fn referenced(
+    entry: &EntryDetail,
+    group_id: Option<&str>,
+    service_id: Option<&str>,
+    field: &str,
+) -> Result<String> {
+    value_of(
+        entry,
+        &Selection {
+            entry_id: entry.summary.id.clone(),
+            group_id: group_id.map(str::to_owned),
+            service_id: service_id.map(str::to_owned),
+            field: field.to_owned(),
+        },
+    )
+}
+
+/// The value a handle names.
+fn named(entry: &EntryDetail, handle: &str) -> Result<String> {
+    value_of(
+        entry,
+        &Handle::parse(handle)
+            .expect("a well formed handle")
+            .selection(),
+    )
+}
+
+/// An entry with two API addresses, a database and two groups.
 struct ExampleCredential;
 impl CredentialReader for ExampleCredential {
     fn get(&self, _: &str) -> Result<EntryDetail> {
         let summary = serde_json::from_value(serde_json::json!({
-            "id":"example", "kind":"api", "title":"Example",
-            "url":"", "notes":"", "pinned":false, "createdAt":0, "updatedAt":0,
+            "id":"example", "kind":"database", "title":"Example",
+            "url":"https://example.invalid", "notes":"", "pinned":false, "createdAt":0, "updatedAt":0,
             "revision":1, "services":[
                 {"id":"a", "protocol":"openai", "url":"https://example.com/a"},
                 {"id":"b", "protocol":"anthropic", "url":"https://example.com/b"}
-            ]
+            ],
+            "database":{"databaseType":"MySQL","host":"db.example.invalid","port":"3306","databaseName":"orcl"}
         }))
         .unwrap();
         Ok(EntryDetail {
@@ -39,35 +70,29 @@ impl CredentialReader for ExampleCredential {
 
 #[test]
 fn multiple_endpoints_require_an_explicit_selection() {
-    assert!(resolve_field(&ExampleCredential, "example", "service_url", None, None).is_err());
+    let entry = ExampleCredential.get("example").unwrap();
+    assert!(referenced(&entry, None, None, "service_url").is_err());
     assert_eq!(
-        resolve_field(
-            &ExampleCredential,
-            "example",
-            "service_url",
-            Some("b"),
-            None
-        )
-        .unwrap(),
+        referenced(&entry, None, Some("b"), "service_url").unwrap(),
         "https://example.com/b"
     );
 }
 
 #[test]
 fn field_resolution_rejects_unknown_fields_and_missing_services() {
-    assert!(resolve_field(&ExampleCredential, "example", "unknown", None, None).is_err());
-    assert!(
-        resolve_field(
-            &ExampleCredential,
-            "example",
-            "service_url",
-            Some("missing"),
-            None
-        )
-        .is_err()
+    let entry = ExampleCredential.get("example").unwrap();
+    // 不支持的字段先报字段错，而不是先报凭据组没指定。
+    let unknown = referenced(&entry, None, None, "unknown").unwrap_err();
+    assert_eq!(unknown.code, "INVALID_INPUT");
+    assert_eq!(unknown.details.unwrap()[0].field, "field");
+    assert_eq!(
+        referenced(&entry, None, Some("missing"), "service_url")
+            .unwrap_err()
+            .code,
+        "SERVICE_NOT_FOUND"
     );
     assert_eq!(
-        resolve_field(&ExampleCredential, "example", "secret", None, Some("prod")).unwrap(),
+        referenced(&entry, Some("prod"), None, "secret").unwrap(),
         "synthetic-secret"
     );
 }
@@ -75,32 +100,90 @@ fn field_resolution_rejects_unknown_fields_and_missing_services() {
 // 多组凭据时必须指定 groupId；secret 优先取密码，没有密码时取 Token；空字段报错而不是写出空值。
 #[test]
 fn multiple_groups_require_group_selection() {
-    let error = resolve_field(&ExampleCredential, "example", "password", None, None).unwrap_err();
+    let entry = ExampleCredential.get("example").unwrap();
+    let error = referenced(&entry, None, None, "password").unwrap_err();
     assert_eq!(error.code, "GROUP_REQUIRED");
     assert_eq!(
-        resolve_field(&ExampleCredential, "example", "secret", None, Some("test")).unwrap(),
+        referenced(&entry, Some("test"), None, "secret").unwrap(),
         "test-password"
     );
     assert_eq!(
-        resolve_field(&ExampleCredential, "example", "token", None, Some("test")).unwrap(),
+        referenced(&entry, Some("test"), None, "token").unwrap(),
         "test-token"
     );
     assert_eq!(
-        resolve_field(&ExampleCredential, "example", "account", None, Some("prod")).unwrap(),
+        referenced(&entry, Some("prod"), None, "account").unwrap(),
         "prod-user"
     );
-    let empty = resolve_field(
-        &ExampleCredential,
-        "example",
-        "password",
-        None,
-        Some("prod"),
-    )
-    .unwrap_err();
+    let empty = referenced(&entry, Some("prod"), None, "password").unwrap_err();
     assert_eq!(empty.code, "FIELD_EMPTY");
-    let missing =
-        resolve_field(&ExampleCredential, "example", "token", None, Some("nope")).unwrap_err();
+    let missing = referenced(&entry, Some("nope"), None, "token").unwrap_err();
     assert_eq!(missing.code, "GROUP_NOT_FOUND");
+}
+
+// 句柄和引用式是同一个解析：同一个值、同样的报错。条目自己的字段不带组，
+// service_url 的中段是 API 地址；不是数据库的条目没有连接信息字段。
+#[test]
+fn a_handle_and_the_reference_name_the_same_value() {
+    let entry = ExampleCredential.get("example").unwrap();
+    for (handle, group_id, service_id, field) in [
+        ("vault:example.prod.secret", Some("prod"), None, "secret"),
+        (
+            "vault:example.test.password",
+            Some("test"),
+            None,
+            "password",
+        ),
+        ("vault:example.test.account", Some("test"), None, "account"),
+        (
+            "vault:example.b.service_url",
+            None,
+            Some("b"),
+            "service_url",
+        ),
+    ] {
+        assert_eq!(
+            named(&entry, handle).unwrap(),
+            referenced(&entry, group_id, service_id, field).unwrap(),
+            "{handle}"
+        );
+    }
+    for (handle, expected) in [
+        ("vault:example.url", "https://example.invalid"),
+        ("vault:example.host", "db.example.invalid"),
+        ("vault:example.port", "3306"),
+        ("vault:example.database_name", "orcl"),
+        ("vault:example.database_type", "MySQL"),
+        // 条目级字段带上了组，组不被理会。
+        ("vault:example.prod.host", "db.example.invalid"),
+    ] {
+        assert_eq!(named(&entry, handle).unwrap(), expected, "{handle}");
+    }
+    assert_eq!(
+        named(&entry, "vault:example.service_url").unwrap_err().code,
+        "SERVICE_REQUIRED"
+    );
+    assert_eq!(
+        named(&entry, "vault:example.nope.secret").unwrap_err().code,
+        "GROUP_NOT_FOUND"
+    );
+    assert_eq!(
+        named(&entry, "vault:example.test.nope").unwrap_err().code,
+        "INVALID_INPUT"
+    );
+
+    let site = SiteCredential.get("site").unwrap();
+    let error = named(&site, "vault:site.host").unwrap_err();
+    assert_eq!(error.code, "INVALID_INPUT");
+    assert_eq!(
+        error.details.unwrap()[0].reason,
+        "只有数据库凭据有连接信息字段。"
+    );
+    // basic 是账号冒号密钥的 base64；没有密码的组取 token。
+    assert_eq!(
+        named(&entry, "vault:example.prod.basic").unwrap(),
+        base64::engine::general_purpose::STANDARD.encode("prod-user:synthetic-secret")
+    );
 }
 
 // ---- 方案 2：密码、token 只由 vault 自己注入 ----
@@ -114,9 +197,23 @@ fn execute(injector: Injector, spec: CommandSpec) -> Result<serde_json::Value> {
     crate::command::execute(injector, spec, None)
 }
 
-/// The injector of a write whose `credentialId` names `entry` and that uses no handle.
+/// The injector of a write whose `credentialId` names `entry` with `field`,
+/// and that uses no handle.
+fn single_with(entry: EntryDetail, field: &str) -> Injector {
+    Injector::command(
+        vec![entry],
+        Some(Selection {
+            entry_id: "site".into(),
+            group_id: None,
+            service_id: None,
+            field: field.into(),
+        }),
+        &[],
+    )
+}
+
 fn single(entry: EntryDetail) -> Injector {
-    Injector::command(vec![entry], true, None, &[])
+    single_with(entry, "password")
 }
 
 /// A fresh copy of the site credential, for each injector that consumes one.
@@ -181,10 +278,10 @@ fn placeholders_render_with_filters() {
         injector.render("{{password|rot13}}").unwrap_err().code,
         "INVALID_INPUT"
     );
-    // {{credential}} 只在写入给了 field 时可用。
+    // {{credential}} 就是这次写入给出的 field。
     assert_eq!(
-        injector.render("{{credential}}").unwrap_err().code,
-        "INVALID_INPUT"
+        injector.render("[{{credential}}]").unwrap().as_str(),
+        "[p@ss \"w0rd\"/+]"
     );
 }
 
@@ -236,8 +333,7 @@ fn command_credential_placeholder_uses_the_field() {
         "echo [$VAULT_C]"
     }));
     spec.env.insert("VAULT_C".into(), "{{credential}}".into());
-    let value = zeroize::Zeroizing::new("tok-123456".to_string());
-    let result = execute(single(entry).with_credential(value, true), spec).unwrap();
+    let result = execute(single_with(entry, "token"), spec).unwrap();
     assert!(result["stdout"].as_str().unwrap().contains("[***]"));
 }
 
@@ -359,6 +455,13 @@ impl CredentialReader for SeveralCredentials {
     }
 }
 
+/// What a handle names, as the write hands it to the injector.
+fn handle(entry: &str, scope: &str, field: &str) -> Selection {
+    Handle::parse(&format!("vault:{entry}.{scope}.{field}"))
+        .unwrap()
+        .selection()
+}
+
 // 句柄各自指向自己的条目和凭据组，一条命令可以混用；输出里用到的密钥全部打码。
 #[test]
 fn handles_name_credentials_of_several_entries_and_output_masks_them_all() {
@@ -368,11 +471,10 @@ fn handles_name_credentials_of_several_entries_and_output_masks_them_all() {
             SeveralCredentials.get("a").unwrap(),
             SeveralCredentials.get("b").unwrap(),
         ],
-        false,
         None,
         &[
-            ("a".to_string(), "default".to_string()),
-            ("b".to_string(), "test".to_string()),
+            handle("a", "default", "token"),
+            handle("b", "test", "password"),
         ],
     );
     let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
@@ -404,31 +506,61 @@ fn handles_name_credentials_of_several_entries_and_output_masks_them_all() {
     assert!(stdout.contains("[***] [***] *** ***"), "{stdout}");
 }
 
+// 条目自己的字段也能用句柄写进命令：地址和账号不是密钥，输出里不打码；basic 是密钥，打码。
+#[test]
+fn handles_name_the_entry_fields_of_a_command() {
+    let mut injector = Injector::command(
+        vec![ExampleCredential.get("example").unwrap()],
+        None,
+        &[
+            handle("example", "b", "service_url"),
+            handle("example", "prod", "basic"),
+        ],
+    );
+    let basic = base64::engine::general_purpose::STANDARD.encode("prod-user:synthetic-secret");
+    assert_eq!(
+        injector
+            .render("{{vault:example.b.service_url}} {{vault:example.host}} {{vault:example.url}} {{vault:example.test.account}}")
+            .unwrap()
+            .as_str(),
+        "https://example.com/b db.example.invalid https://example.invalid test-user"
+    );
+    assert_eq!(
+        injector
+            .render("{{vault:example.prod.basic}}")
+            .unwrap()
+            .as_str(),
+        basic
+    );
+    assert_eq!(
+        injector.mask_output(format!("{basic} db.example.invalid").as_bytes(), false),
+        "*** db.example.invalid"
+    );
+}
+
 // 不带 credentialId 时短占位符无物可指：报错而不是写出空值；格式不对的句柄同样报错，不当作文本交给程序。
 #[test]
 fn short_placeholders_need_the_credential_entry_and_broken_handles_are_refused() {
     let mut injector = Injector::command(
         vec![SeveralCredentials.get("a").unwrap()],
-        false,
         None,
-        &[("a".to_string(), "default".to_string())],
+        &[handle("a", "default", "token")],
     );
     for template in ["{{password}}", "{{credential}}"] {
         let error = injector.render(template).unwrap_err();
         assert_eq!(error.code, "INVALID_INPUT", "{template}");
         assert_eq!(error.details.unwrap()[0].field, "placeholder");
     }
-    assert_eq!(
-        injector.render("{{vault:a.default}}").unwrap_err().code,
-        "INVALID_INPUT"
-    );
-    assert_eq!(
-        injector
-            .render("{{Vault:a.default.token}}")
-            .unwrap_err()
-            .code,
-        "INVALID_INPUT"
-    );
+    // 凭据组的字段不能省掉组。
+    for template in [
+        "{{vault:a.default}}",
+        "{{vault:a.password}}",
+        "{{Vault:a.default.token}}",
+    ] {
+        let error = injector.render(template).unwrap_err();
+        assert_eq!(error.code, "INVALID_INPUT", "{template}");
+        assert_eq!(error.details.unwrap()[0].field, "placeholder", "{template}");
+    }
     assert_eq!(
         injector.render("{{vault:a.nope.token}}").unwrap_err().code,
         "GROUP_NOT_FOUND"
@@ -456,9 +588,8 @@ fn short_placeholders_and_handles_are_mixed_when_a_credential_entry_is_given() {
             SeveralCredentials.get("b").unwrap(),
             SeveralCredentials.get("a").unwrap(),
         ],
-        true,
-        Some("test".to_string()),
-        &[("a".to_string(), "default".to_string())],
+        Some(handle("b", "test", "password")),
+        &[handle("a", "default", "token")],
     );
     assert_eq!(
         injector.targets().collect::<Vec<_>>(),
@@ -469,9 +600,9 @@ fn short_placeholders_and_handles_are_mixed_when_a_credential_entry_is_given() {
     );
     assert_eq!(
         injector
-            .render("{{password}} {{vault:a.default.token}} {{account}}")
+            .render("{{password}} {{vault:a.default.token}} {{account}} {{credential}}")
             .unwrap()
             .as_str(),
-        "pass-of-b-test token-of-a test-user"
+        "pass-of-b-test token-of-a test-user pass-of-b-test"
     );
 }

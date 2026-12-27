@@ -686,7 +686,7 @@ fn six_permissions_revoke_live_sessions_and_do_not_restrict_desktop() {
             expected_revision: entry.revision,
         }]),
         Operation::CaptureTarget(CaptureRequest::default()),
-        Operation::Write(serde_json::from_value(json!({"credentialId":entry.id,"field":"secret","target":{"type":"input","targetId":"unused"}})).unwrap()),
+        Operation::Write(serde_json::from_value(json!({"credentialId":entry.id,"field":"secret","target":{"type":"auto","targetId":"unused"}})).unwrap()),
         write(&entry.id, &dir.path().join("denied.txt")),
     ];
     for op in operations {
@@ -765,12 +765,103 @@ fn file_and_window_permissions_are_independent_and_checked_before_execution() {
             .code,
         "PERMISSION_DENIED"
     );
-    let input=serde_json::from_value(json!({"credentialId":entry.id,"field":"secret","target":{"type":"input","targetId":"invalid"}})).unwrap();
-    assert_eq!(
-        mcp.execute(Operation::Write(input)).unwrap()["status"],
-        "target_unavailable"
-    );
+    // 窗口填写只有 auto 一种目标；凭据用引用式或句柄指名，结果相同。
+    let shown = mcp
+        .execute(Operation::Read(vec![entry.id.clone()]))
+        .unwrap();
+    let handle = shown[0]["groups"][0]["handles"]["password"]
+        .as_str()
+        .unwrap();
+    for credential in [
+        json!({"credentialId":entry.id,"field":"secret"}),
+        json!({"value":handle}),
+    ] {
+        let mut write = credential;
+        write["target"] = json!({"type":"auto","targetId":"invalid"});
+        let write = Operation::Write(serde_json::from_value(write).unwrap());
+        assert_eq!(mcp.execute(write).unwrap()["status"], "target_unavailable");
+    }
     assert!(!dir.path().join("denied.txt").exists());
+}
+// auto 和 file 目标用 value 句柄指名要写入的值，与 command 的句柄是同一种：非密钥字段写进文件，
+// 密钥不进文件，两种写法不能混，句柄指向的条目同样按规则检查。
+#[test]
+fn single_value_targets_take_a_handle_and_check_its_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = open(dir.path(), false).unwrap();
+    let mcp = open(dir.path(), true).unwrap();
+    let second: EntryInput = serde_json::from_value(json!({
+        "kind":"password","title":"handle value fixture","url":"https://value.invalid",
+        "groups":[{"environment":"prod","account":"value-user","password":"FAKE_VALUE_SECRET_7373"}]
+    }))
+    .unwrap();
+    let second = desktop
+        .call::<Vec<EntrySummary>>(Operation::Create(vec![second]))
+        .unwrap()
+        .remove(0);
+    let shown = mcp
+        .execute(Operation::Read(vec![second.id.clone()]))
+        .unwrap();
+    let handle = |field: &str| shown[0]["groups"][0]["handles"][field].as_str().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let file = |value: &str, name: &str| {
+        Operation::Write(
+            serde_json::from_value(
+                json!({"value":value,"target":{"type":"file","path":path(name)}}),
+            )
+            .unwrap(),
+        )
+    };
+    assert!(mcp.execute(file(handle("account"), "account.txt")).is_ok());
+    assert_eq!(
+        std::fs::read_to_string(path("account.txt")).unwrap(),
+        "value-user"
+    );
+    // 条目自己的字段不带组。
+    assert!(
+        mcp.execute(file(&format!("{{{{vault:{}.url}}}}", second.id), "url.txt"))
+            .is_ok()
+    );
+    assert_eq!(
+        std::fs::read_to_string(path("url.txt")).unwrap(),
+        "https://value.invalid"
+    );
+    let secret = mcp
+        .execute(file(handle("password"), "secret.txt"))
+        .unwrap_err();
+    assert_eq!(secret.code, "SECRET_FILE_WRITE_FORBIDDEN");
+    assert!(!path("secret.txt").exists());
+
+    let mut mixed = json!({"value":handle("password"),"credentialId":second.id,"field":"password"});
+    mixed["target"] = json!({"type":"file","path":path("mixed.txt")});
+    let mixed = mcp
+        .execute(Operation::Write(serde_json::from_value(mixed).unwrap()))
+        .unwrap_err();
+    assert_eq!(mixed.details.unwrap()[0].field, "value");
+
+    // 句柄指向的条目被窗口填写规则拒绝：在运行前拒绝，不带 credentialId 也逃不过。
+    let mut policy = settings(&desktop);
+    policy.mcp_entry_rules.insert(
+        second.id.clone(),
+        PermissionRule {
+            fill_input: Some(false),
+            ..Default::default()
+        },
+    );
+    desktop.execute(Operation::SaveSettings(policy)).unwrap();
+    let mut window = json!({"value":handle("password")});
+    window["target"] = json!({"type":"auto","targetId":"invalid"});
+    assert_eq!(
+        mcp.execute(Operation::Write(serde_json::from_value(window).unwrap()))
+            .unwrap_err()
+            .code,
+        "PERMISSION_DENIED"
+    );
+    // 规则只管窗口填写，文件照常。
+    assert!(
+        mcp.execute(file(handle("account"), "after-rule.txt"))
+            .is_ok()
+    );
 }
 // 句柄让一条命令用到多个条目的凭据：每个条目都按规则检查，命令照常运行且 MCP 返回里没有明文，
 // 元数据随每组凭据给出句柄。
