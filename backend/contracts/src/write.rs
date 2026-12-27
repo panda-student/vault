@@ -26,9 +26,9 @@ fn entry_level(field: &str) -> bool {
     .any(|known| field.eq_ignore_ascii_case(known))
 }
 
-/// One stored value a write uses, however it was named: its entry, its
-/// credential group and its field. `service_id` picks the address `service_url`
-/// means; a field of the entry itself has no group.
+/// One stored value a write uses: its entry, its credential group and its
+/// field. `service_id` picks the address `service_url` means; a field of the
+/// entry itself has no group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     pub entry_id: String,
@@ -127,43 +127,30 @@ pub fn placeholders(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The names a command template used before handles named one credential in
+/// full. They are refused rather than handed to a program as text: a password
+/// literally set to `{{password}}` would fail where nobody looks.
+pub const RETIRED_NAMES: [&str; 6] = [
+    "account",
+    "password",
+    "token",
+    "secret",
+    "credential",
+    "basic",
+];
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WriteArgs {
-    /// The value a target other than a command writes: one handle, as a
-    /// listing returned it. The reference spelling below names the same value.
+    /// The value a target other than a command writes: one handle, exactly as
+    /// a listing returned it. A command names its values in its own text.
     #[serde(default, deserialize_with = "optional")]
     pub value: Option<String>,
-    /// Entry whose group the short placeholders in a command name, and, with
-    /// `field`, the value of any target. The reference spelling, accepted
-    /// beside `value` until every caller names values by handle.
-    #[serde(default, deserialize_with = "optional")]
-    pub credential_id: Option<String>,
-    pub service_id: Option<String>,
-    /// With `credentialId`, when the entry has more than one credential group.
-    pub group_id: Option<String>,
-    /// With `credentialId`: the value every target but a command fills, and
-    /// what `{{credential}}` stands for in a command.
-    #[serde(default, deserialize_with = "optional")]
-    pub field: Option<String>,
     pub target: Destination,
 }
 
 impl WriteArgs {
-    pub fn credential_id(&self) -> Option<&str> {
-        self.credential_id.as_deref()
-    }
-    /// The entry of `credentialId` with its `field`, when both are given.
-    pub fn primary(&self) -> Option<Selection> {
-        Some(Selection {
-            entry_id: self.credential_id.clone()?,
-            group_id: self.group_id.clone(),
-            service_id: self.service_id.clone(),
-            field: self.field.clone()?,
-        })
-    }
-    /// The value a target other than a command writes: `value` names it, else
-    /// `credentialId` with `field`. `None` for a command.
+    /// The value a target other than a command writes; `None` for a command.
     pub fn selection(&self) -> Option<Selection> {
         if self.is_command() {
             return None;
@@ -172,11 +159,10 @@ impl WriteArgs {
             .as_deref()
             .and_then(handle_of)
             .map(|handle| handle.selection())
-            .or_else(|| self.primary())
     }
-    /// Handles in the order a command uses them: arguments, then environment
-    /// values, then standard input. Other targets name none.
-    pub fn handles(&self) -> Vec<Handle<'_>> {
+    /// The texts a command holds: its arguments, environment values, then
+    /// standard input. Other targets hold none.
+    fn command_texts(&self) -> Option<impl Iterator<Item = &str>> {
         let Destination::Command {
             command,
             env,
@@ -184,27 +170,31 @@ impl WriteArgs {
             ..
         } = &self.target
         else {
-            return Vec::new();
+            return None;
         };
-        command
-            .iter()
-            .chain(env.values())
-            .chain(stdin)
+        Some(
+            command
+                .iter()
+                .map(String::as_str)
+                .chain(env.values().map(String::as_str))
+                .chain(stdin.as_deref()),
+        )
+    }
+    /// Handles in the order a command uses them. Other targets name none.
+    pub fn handles(&self) -> Vec<Handle<'_>> {
+        self.command_texts()
+            .into_iter()
+            .flatten()
             .flat_map(|text| placeholders(text).filter_map(Handle::parse))
             .collect()
     }
-    /// Every entry this write uses: the value it writes, then the entries the
-    /// handles of a command name, each once. Authorization checks all of them.
+    /// Every entry this write uses: the one its handles name, each once.
+    /// Authorization checks all of them.
     pub fn entries(&self) -> Vec<String> {
         let named: Vec<String> = if self.is_command() {
-            self.credential_id
+            self.handles()
                 .iter()
-                .cloned()
-                .chain(
-                    self.handles()
-                        .iter()
-                        .map(|handle| handle.entry_id.to_owned()),
-                )
+                .map(|handle| handle.entry_id.to_owned())
                 .collect()
         } else {
             self.selection()
@@ -219,69 +209,37 @@ impl WriteArgs {
             ids
         })
     }
-    /// Whether the write names what it uses, in one spelling: a command needs
-    /// `credentialId` with `field`, or at least one handle, and no `value`;
-    /// every other target needs `value`, or `credentialId` with `field`.
+    /// Whether the write names what it uses: a command needs a handle and no
+    /// `value`; every other target needs `value`, one handle.
     pub fn validate(&self) -> Result<()> {
-        for (name, given) in [
-            ("groupId", self.group_id.is_some()),
-            ("serviceId", self.service_id.is_some()),
-        ] {
-            if given && self.credential_id().is_none() {
-                return Err(AppError::invalid().with(
-                    name,
-                    "groupId 和 serviceId 跟 credentialId 一起用；句柄已自带凭据组和 API 地址。",
-                ));
-            }
-        }
-        if let Some(value) = &self.value {
-            if self.is_command() {
+        if self.is_command() {
+            if self.value.is_some() {
                 return Err(
-                    AppError::invalid().with("value", "command 的值由占位符指名，不传 value。")
+                    AppError::invalid().with("value", "command 的值由句柄指名，不传 value。")
                 );
             }
-            if self.credential_id().is_some() {
-                return Err(
-                    AppError::invalid().with("value", "value 与 credentialId、field 只给一种。")
-                );
-            }
-            if handle_of(value).is_none() {
-                return Err(AppError::invalid().with(
-                    "value",
-                    "value 要写一个句柄，例如 {{vault:<条目id>.<组id>.password}}（search_entries 的 handles 里有）；条目自己的字段不带组，例如 {{vault:<条目id>.host}}。",
-                ));
-            }
-            return Ok(());
-        }
-        // A command names its values in its own text: handles are enough, and
-        // short names need the entry of `credentialId`.
-        if self.is_command() && self.credential_id().is_none() {
-            return if self.handles().is_empty() {
+            // A handle meant but malformed is reported where it stands.
+            let named = self.command_texts().is_some_and(|texts| {
+                texts
+                    .into_iter()
+                    .any(|text| placeholders(text).any(Handle::is_name))
+            });
+            return if named {
+                Ok(())
+            } else {
                 Err(AppError::invalid().with(
                     "command",
-                    "command 目标需要至少一个句柄，例如 {{vault:<条目id>.<组id>.token}}（search_entries 的结果里有）；或同时给 credentialId 和 field。",
+                    "command 目标至少要有一个句柄，例如 {{vault:<条目id>.<组id>.token}}（search_entries 的 handles 里有）。",
                 ))
-            } else {
-                Ok(())
             };
         }
-        for (field, missing, reason) in [
-            (
-                "credentialId",
-                self.credential_id().is_none(),
-                "缺少 credentialId。",
-            ),
-            (
-                "field",
-                self.field.is_none(),
-                "缺少 field，例如 password、token、account。",
-            ),
-        ] {
-            if missing {
-                return Err(AppError::invalid().with(field, reason));
-            }
+        if self.selection().is_some() {
+            return Ok(());
         }
-        Ok(())
+        Err(AppError::invalid().with(
+            "value",
+            "value 要写一个句柄，例如 {{vault:<条目id>.<组id>.password}}（search_entries 的 handles 里有）；条目自己的字段不带组，例如 {{vault:<条目id>.host}}。",
+        ))
     }
     pub fn is_file(&self) -> bool {
         matches!(self.target, Destination::File { .. })
@@ -317,11 +275,10 @@ pub struct AutoTarget {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Destination {
     Auto(AutoTarget),
-    /// A program vault starts itself. Stored values go where placeholders stand
-    /// in `command`, `env` values and `stdin`: handles such as
-    /// `{{vault:<entry id>.<group id>.password}}` name any entry, short names
-    /// such as `{{password}}` the entry of `credentialId`; vault waits for the
-    /// program and returns its output with those values masked.
+    /// A program vault starts itself. Stored values go where handles stand in
+    /// `command`, `env` values and `stdin`, such as
+    /// `{{vault:<entry id>.<group id>.password}}`; vault waits for the program
+    /// and returns its output with those values masked.
     Command {
         command: Vec<String>,
         cwd: Option<PathBuf>,
@@ -336,6 +293,8 @@ pub enum Destination {
         #[serde(default)]
         mode: FileMode,
         template: Option<String>,
+        /// The marker in the template or the existing file that the value
+        /// replaces; `{{value}}` when left out.
         placeholder: Option<String>,
     },
 }
@@ -425,21 +384,16 @@ mod tests {
         assert_eq!(names, ["x", "y"]);
     }
 
-    // 命令按使用顺序列出句柄；其它目标没有句柄；条目去重且 credentialId 排第一。
+    // 命令按使用顺序列出句柄和条目（去重）；其它目标没有句柄。
     #[test]
     fn command_lists_its_handles_and_entries_in_order() {
-        let command = |target: Value| {
-            serde_json::from_value::<WriteArgs>(
-                json!({"credentialId":"a","field":"token","target":target}),
-            )
-            .unwrap()
-        };
-        let args = command(json!({
-            "type":"command",
+        let args = serde_json::from_value::<WriteArgs>(json!({
+            "target":{"type":"command",
             "command":["prog","{{vault:b.g.password}}","{{vault:a.g.token|json}}"],
             "env":{"T":"{{vault:b.g.token}} {{not-a-handle}}"},
-            "stdin":"{{vault:c.default.secret}} {{vault:d.host}}"
-        }));
+            "stdin":"{{vault:c.default.secret}} {{vault:d.host}}"}
+        }))
+        .unwrap();
         let handles: Vec<_> = args
             .handles()
             .iter()
@@ -455,39 +409,36 @@ mod tests {
                 ("d", None, "host")
             ]
         );
-        assert_eq!(args.entries(), ["a", "b", "c", "d"]);
+        assert_eq!(args.entries(), ["b", "a", "c", "d"]);
+        assert!(args.selection().is_none());
 
         let file = serde_json::from_value::<WriteArgs>(
             json!({"value":"{{vault:b.g.token}}","target":{"type":"file","path":"out.txt"}}),
         )
         .unwrap();
         assert!(file.handles().is_empty());
+        assert_eq!(file.entries(), ["b"]);
     }
 
-    // 单值目标用 value 句柄或引用式指名同一个值；两种写法都是同一个 Selection。
+    // 单值目标用 value 句柄指名要写入的值：条目、组或 API 地址、字段都由句柄给出。
     #[test]
-    fn a_single_value_target_names_its_value_by_handle_or_reference() {
+    fn a_single_value_target_names_its_value_by_handle() {
         let file = |fields: Value| {
             let mut value = fields;
             value["target"] = json!({"type":"file","path":"out.txt"});
             serde_json::from_value::<WriteArgs>(value).unwrap()
         };
-        let selection = Selection {
-            entry_id: "b".into(),
-            group_id: Some("g".into()),
-            service_id: None,
-            field: "token".into(),
-        };
-        let by_handle = file(json!({"value":"{{vault:b.g.token}}"}));
-        assert_eq!(by_handle.selection(), Some(selection.clone()));
-        assert_eq!(by_handle.entries(), ["b"]);
-        by_handle.validate().unwrap();
         assert_eq!(
-            file(json!({"credentialId":"b","groupId":"g","field":"token"})).selection(),
-            Some(selection)
+            file(json!({"value":"{{vault:b.g.token}}"})).selection(),
+            Some(Selection {
+                entry_id: "b".into(),
+                group_id: Some("g".into()),
+                service_id: None,
+                field: "token".into(),
+            })
         );
         assert_eq!(
-            file(json!({"credentialId":"b","field":"service_url","serviceId":"s"})).selection(),
+            file(json!({"value":"{{vault:b.s.service_url}}"})).selection(),
             Some(Selection {
                 entry_id: "b".into(),
                 group_id: None,
@@ -496,99 +447,67 @@ mod tests {
             })
         );
         assert_eq!(
-            file(json!({"value":"{{vault:b.host}}"}))
+            file(json!({"value":"{{vault:B.Host}}"}))
                 .selection()
                 .unwrap()
                 .field,
             "host"
         );
-        let blank = file(json!({"value":"","credentialId":"b","field":"token"}));
-        assert_eq!(blank.value, None);
-        blank.validate().unwrap();
+        // 空字符串等于没给。
+        assert_eq!(file(json!({"value":""})).value, None);
     }
 
-    // 两种写法不能混；value 只收一个句柄；groupId/serviceId 不单独出现。
+    // 引用式写法已删除：多出来的参数不被接受。
     #[test]
-    fn the_two_spellings_are_never_mixed() {
-        let error = |fields: Value| {
+    fn the_reference_spelling_is_not_accepted() {
+        for fields in [
+            json!({"credentialId":"b","field":"token"}),
+            json!({"value":"{{vault:b.g.token}}","groupId":"g"}),
+            json!({"value":"{{vault:b.g.token}}","credentialId":"b","field":"token"}),
+        ] {
             let mut value = fields;
             value["target"] = json!({"type":"file","path":"out.txt"});
-            let error = serde_json::from_value::<WriteArgs>(value)
-                .unwrap()
-                .validate()
-                .unwrap_err();
-            (error.code, error.details.unwrap()[0].field.clone())
-        };
-        assert_eq!(
-            error(json!({"value":"{{vault:b.g.token}}","credentialId":"b","field":"token"})),
-            ("INVALID_INPUT".into(), "value".into())
-        );
-        for bad in [
-            "{{password}}",
-            "{{vault:b.password}}",
-            "{{vault:b.g.token|url}}",
-            "b",
-        ] {
-            assert_eq!(
-                error(json!({"value":bad})),
-                ("INVALID_INPUT".into(), "value".into()),
-                "{bad}"
-            );
+            let error = serde_json::from_value::<WriteArgs>(value).unwrap_err();
+            assert!(error.to_string().contains("unknown field"), "{error}");
         }
-        for (name, stray) in [("groupId", "g"), ("serviceId", "s")] {
-            let mut fields = json!({name:stray});
-            fields["value"] = json!("{{vault:b.g.token}}");
-            assert_eq!(
-                error(fields.clone()),
-                ("INVALID_INPUT".into(), name.into()),
-                "{fields}"
-            );
-            let mut command = json!({name:stray});
-            command["target"] = json!({"type":"command","command":["prog","{{vault:b.g.token}}"]});
-            let error = serde_json::from_value::<WriteArgs>(command)
-                .unwrap()
-                .validate()
-                .unwrap_err();
-            assert_eq!(error.details.unwrap()[0].field, name);
-        }
-        let mut command = json!({"value":"{{vault:b.g.token}}"});
-        command["target"] = json!({"type":"command","command":["prog"]});
-        let error = serde_json::from_value::<WriteArgs>(command)
-            .unwrap()
-            .validate()
-            .unwrap_err();
-        assert_eq!(error.details.unwrap()[0].field, "value");
     }
 
-    // command 可以只给句柄；其它目标必须有 value 或 credentialId 加 field；空字符串等于没给。
+    // command 至少要有一个句柄且不传 value；其它目标必须有 value，且只能是一个句柄。
     #[test]
-    fn a_command_needs_a_credential_entry_or_a_handle_and_other_targets_a_value() {
+    fn a_command_needs_a_handle_and_other_targets_a_value() {
         let command = |fields: Value| {
             let mut value = fields;
             value["target"] = json!({"type":"command","command":["prog","{{vault:b.g.token}}"]});
             serde_json::from_value::<WriteArgs>(value).unwrap()
         };
         command(json!({})).validate().unwrap();
-        let blank = command(json!({"credentialId":"","field":""}));
-        assert_eq!(blank.credential_id(), None);
-        assert_eq!(blank.field, None);
-        blank.validate().unwrap();
 
-        let mut neither = command(json!({}));
-        neither.target = Destination::Command {
-            command: vec!["prog".into()],
-            cwd: None,
-            env: BTreeMap::new(),
-            stdin: None,
-            timeout_seconds: None,
+        let command_without = |text: &str| {
+            let mut args = command(json!({}));
+            args.target = Destination::Command {
+                command: vec!["prog".into(), text.into()],
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_seconds: None,
+            };
+            args
         };
-        let error = neither.validate().unwrap_err();
+        let error = command_without("{{other}}").validate().unwrap_err();
         assert_eq!(error.code, "INVALID_INPUT");
         assert_eq!(error.details.unwrap()[0].field, "command");
+        // 格式不对的句柄留给渲染处报错，那里能指出它。
+        command_without("{{vault:b.password}}").validate().unwrap();
 
-        for (fields, missing) in [
-            (json!({}), "credentialId"),
-            (json!({"credentialId":"a"}), "field"),
+        let with_value = command(json!({"value":"{{vault:b.g.token}}"}));
+        let error = with_value.validate().unwrap_err();
+        assert_eq!(error.details.unwrap()[0].field, "value");
+
+        for fields in [
+            json!({}),
+            json!({"value":"{{password}}"}),
+            json!({"value":"{{vault:b.password}}"}),
+            json!({"value":"{{vault:b.g.token|url}}"}),
         ] {
             let mut value = fields;
             value["target"] = json!({"type":"auto","targetId":"t"});
@@ -596,7 +515,7 @@ mod tests {
                 .unwrap()
                 .validate()
                 .unwrap_err();
-            assert_eq!(error.details.unwrap()[0].field, missing);
+            assert_eq!(error.details.unwrap()[0].field, "value");
         }
     }
 

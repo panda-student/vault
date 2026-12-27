@@ -29,7 +29,6 @@ pub(crate) fn execute(
     args.validate()?;
     // Authorization checked every entry the write names before this ran.
     let referenced = args.entries();
-    let primary = args.primary();
     let handles: Vec<Selection> = args
         .handles()
         .iter()
@@ -55,8 +54,7 @@ pub(crate) fn execute(
             for id in &referenced {
                 entries.push(vault.get(id)?);
             }
-            // `entries` starts with the entry of `credentialId` when there is one.
-            let injector = Injector::command(entries, primary, &handles);
+            let injector = Injector::command(entries, &handles);
             // git, ssh and sudo ask through a helper rather than reading stdin;
             // vault answers those prompts itself when they match the credential.
             let askpass = askpass_answers(injector.entries(), injector.targets())
@@ -94,14 +92,16 @@ pub(crate) fn execute(
             {
                 return Err(AppError::new(
                     "SECRET_FILE_WRITE_FORBIDDEN",
-                    "密码和 token 不能写进文件。需要它的程序请用 command 目标让 vault 自己运行并注入（环境变量、参数占位符或标准输入），登录网页请用 auto 目标。",
+                    "密码和 token 不能写进文件。需要它的程序请用 command 目标让 vault 自己运行并注入（参数、环境变量值或标准输入里的句柄），登录网页请用 auto 目标。",
                 ));
             }
             // Absolute local paths only: no shell, script, clipboard or URL transport.
             if !path.is_absolute() || path.file_name().is_none() {
                 return Err(failed("ABSOLUTE_FILE_PATH_REQUIRED"));
             }
-            let marker = placeholder.as_deref().unwrap_or("{{credential}}");
+            // The value replaces the marker, wherever the template or the existing
+            // file holds it.
+            let marker = placeholder.as_deref().unwrap_or("{{value}}");
             if marker.is_empty() || marker.len() > 4096 {
                 return Err(AppError::invalid());
             }
@@ -120,7 +120,7 @@ pub(crate) fn execute(
                 }
                 fs::read_to_string(&path).map_err(|_| failed("UTF8_FILE_REQUIRED"))?
             } else {
-                template.unwrap_or_else(|| "{{credential}}".into())
+                template.unwrap_or_else(|| "{{value}}".into())
             });
             if source.len() > 4 * 1024 * 1024 || source.matches(marker).count() != 1 {
                 return Err(failed("PLACEHOLDER_MUST_OCCUR_ONCE"));

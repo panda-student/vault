@@ -1,15 +1,14 @@
-//! Puts stored values where placeholders stand and remembers every form of what
-//! it put in, so output can be masked before it goes back to the caller. A
-//! handle such as `{{vault:<entry id>.<group id>.<password>}}` names any entry, a
-//! short name such as `{{password}}` the credential of `credentialId`. Values are
-//! read by the same function as for every other target; the secret never passes
-//! through the caller.
+//! Puts stored values where handles stand and remembers every form of what it
+//! put in, so output can be masked before it goes back to the caller. A handle
+//! such as `{{vault:<entry id>.<group id>.<password>}}` names one credential in
+//! full. Values are read by the same function as for every other target; the
+//! secret never passes through the caller.
 use base64::Engine;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use vault_contracts::{
     credentials::EntryDetail,
     errors::{AppError, Result},
-    write::{Handle, Selection},
+    write::{Handle, RETIRED_NAMES, Selection},
 };
 use zeroize::Zeroizing;
 
@@ -17,7 +16,7 @@ const TEMPLATE_LIMIT: usize = 4 * 1024 * 1024;
 const MASK: &str = "***";
 
 /// One credential group a command may use: its entry by index among the loaded
-/// entries, and the group by id (`None` when the entry has a single group).
+/// entries, and the group by id (`None` for a field of the entry itself).
 pub(crate) type Target = (usize, Option<String>);
 
 fn placeholder_error(reason: &str) -> AppError {
@@ -54,41 +53,28 @@ fn remember_forms(masks: &mut Vec<Zeroizing<String>>, value: &str) {
 /// could come back in a response, so the response can be masked.
 pub(crate) struct Injector {
     entries: Vec<EntryDetail>,
-    /// The entry of `credentialId` and what its `field` names; short
-    /// placeholders name that entry's group.
-    primary: Option<(usize, Selection)>,
-    /// Every group the command may name, the one short placeholders name first.
+    /// Every group the command may name, in order of first use.
     groups: Vec<Target>,
     masks: Vec<Zeroizing<String>>,
 }
 
 impl Injector {
-    /// For a command. `entries` holds the entry of `primary` first when there is
-    /// one, then the entries its handles name.
-    pub(crate) fn command(
-        entries: Vec<EntryDetail>,
-        primary: Option<Selection>,
-        handles: &[Selection],
-    ) -> Self {
-        let index = |id: &str| {
-            entries
-                .iter()
-                .position(|entry| entry.summary.id == id)
-                .expect("the entry of every named value is loaded")
-        };
-        let mut groups: Vec<Target> = primary
-            .as_ref()
-            .map(|selection| vec![(0, selection.group_id.clone())])
-            .unwrap_or_default();
+    /// For a command. `entries` holds the entry of every handle it names.
+    pub(crate) fn command(entries: Vec<EntryDetail>, handles: &[Selection]) -> Self {
+        let mut groups: Vec<Target> = Vec::new();
         for handle in handles {
-            let target = (index(&handle.entry_id), handle.group_id.clone());
+            // The write loads the entry of every handle before anything runs.
+            let index = entries
+                .iter()
+                .position(|entry| entry.summary.id == handle.entry_id)
+                .expect("the entry of every handle is loaded");
+            let target = (index, handle.group_id.clone());
             if !groups.contains(&target) {
                 groups.push(target);
             }
         }
         Self {
             entries,
-            primary: primary.map(|selection| (0, selection)),
             groups,
             masks: Vec::new(),
         }
@@ -102,39 +88,14 @@ impl Injector {
         self.groups.iter()
     }
 
-    /// The value a placeholder names, and whether it is a secret: of the entry
-    /// and group its handle names, or else of the group short placeholders
-    /// stand for.
-    fn value(
-        &mut self,
-        handle: Option<Handle<'_>>,
-        name: &str,
-    ) -> Result<(Zeroizing<String>, bool)> {
-        let (entry, selection) = match handle {
-            Some(handle) => {
-                let selection = handle.selection();
-                let entry = self
-                    .entries
-                    .iter()
-                    .find(|entry| entry.summary.id == selection.entry_id)
-                    .ok_or_else(|| AppError::new("NOT_FOUND", "句柄指向的条目不存在。"))?;
-                (entry, selection)
-            }
-            None => {
-                let (index, primary) = self.primary.as_ref().ok_or_else(|| {
-                    placeholder_error(
-                        "{{password}} 这类短占位符需要 credentialId；不带 credentialId 时请写句柄，例如 {{vault:<条目id>.<组id>.password}}。",
-                    )
-                })?;
-                // `{{credential}}` is the value of the write's own `field`; the
-                // other short names name a field of its group.
-                let mut selection = primary.clone();
-                if name != "credential" {
-                    selection.field = name.to_owned();
-                }
-                (&self.entries[*index], selection)
-            }
-        };
+    /// The value a handle names, and whether it is a secret.
+    fn value(&mut self, handle: Handle<'_>) -> Result<(Zeroizing<String>, bool)> {
+        let selection = handle.selection();
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.summary.id == selection.entry_id)
+            .ok_or_else(|| AppError::new("NOT_FOUND", "句柄指向的条目不存在。"))?;
         let value = Zeroizing::new(crate::value::value_of(entry, &selection)?);
         let secret = selection.is_secret();
         if secret {
@@ -143,11 +104,12 @@ impl Injector {
         Ok((value, secret))
     }
 
-    /// Replaces handles `{{vault:<entry id>.<group id>.<field>}}` and the short
-    /// names `{{account}}`, `{{password}}`, `{{token}}`, `{{secret}}`,
-    /// `{{credential}}` and `{{basic}}`, each optionally followed by filters
-    /// `|json`, `|url` or `|base64`. A name meant as a handle but malformed is
-    /// refused rather than handed on as text; any other `{{...}}` is left as written.
+    /// Replaces handles `{{vault:<entry id>.<group id>.<field>}}`, each
+    /// optionally followed by filters `|json`, `|url` or `|base64`. A handle
+    /// meant but malformed is refused rather than handed on as text. So is a
+    /// name that used to stand for the entry of `credentialId`: a program must
+    /// never receive `{{password}}` as its password. Any other `{{...}}` is
+    /// left as written.
     pub(crate) fn render(&mut self, template: &str) -> Result<Zeroizing<String>> {
         if template.len() > TEMPLATE_LIMIT {
             return Err(placeholder_error("单项内容不能超过 4 MB。"));
@@ -161,25 +123,24 @@ impl Injector {
             let inner = &rest[start + 2..start + 2 + length];
             let mut parts = inner.split('|').map(str::trim);
             let raw = parts.next().unwrap_or("");
-            // Ids keep their case; only short names are matched without it.
-            let name = raw.to_ascii_lowercase();
+            // Ids keep their case; only names are matched without it.
             let handle = Handle::parse(raw);
             if handle.is_none() && Handle::is_name(raw) {
                 return Err(placeholder_error(
                     "句柄格式应为 {{vault:<条目id>.<组id>.<字段>}}；条目自己的字段不带组，例如 {{vault:<条目id>.host}}。",
                 ));
             }
-            if handle.is_none()
-                && !matches!(
-                    name.as_str(),
-                    "account" | "password" | "token" | "secret" | "credential" | "basic"
-                )
-            {
+            let Some(handle) = handle else {
+                if RETIRED_NAMES.contains(&raw.trim().to_ascii_lowercase().as_str()) {
+                    return Err(placeholder_error(
+                        "短占位符已停用，请写句柄，例如 {{vault:<条目id>.<组id>.password}}（search_entries 的 handles 里有）。",
+                    ));
+                }
                 out.push_str(&rest[..start + 2 + length + 2]);
                 rest = &rest[start + 2 + length + 2..];
                 continue;
-            }
-            let (mut value, secret) = self.value(handle, &name)?;
+            };
+            let (mut value, secret) = self.value(handle)?;
             for filter in parts {
                 value = Zeroizing::new(match filter.to_ascii_lowercase().as_str() {
                     "json" => {
@@ -193,7 +154,7 @@ impl Injector {
                     "base64" => base64::engine::general_purpose::STANDARD.encode(value.as_str()),
                     _ => {
                         return Err(placeholder_error(
-                            "占位符过滤器只支持 json、url、base64，例如 {{password|json}}。",
+                            "占位符过滤器只支持 json、url、base64，例如 {{vault:<条目id>.<组id>.password|json}}。",
                         ));
                     }
                 });

@@ -173,7 +173,7 @@ fn scoped_batch_mutations_roll_back_and_mcp_cannot_relabel_to_escalate() {
         "PERMISSION_DENIED"
     );
     let target = dir.path().join("must-not-exist.txt");
-    assert!(mcp.execute(write(&es[2].id, &target)).is_err());
+    assert!(mcp.execute(write(&es[2], &target)).is_err());
     assert!(!target.exists());
 }
 #[test]
@@ -225,7 +225,7 @@ fn rules_rename_delete_encrypt_and_remain_attached_to_restored_entry() {
         .unwrap();
     assert_eq!(restored.tags, vec!["RENAMED_TAG"]);
     assert!(
-        mcp.execute(write(&restored.id, &dir.path().join("denied.txt")))
+        mcp.execute(write(&restored, &dir.path().join("denied.txt")))
             .is_err()
     );
     assert_eq!(
@@ -509,17 +509,24 @@ fn validation_errors_carry_field_details_for_self_correction() {
     assert_eq!(error.details.as_ref().unwrap()[0].field, "title");
 }
 
-fn write_field(id: &str, field: &str, path: &Path) -> Operation {
+/// The handle of one field of an entry's first group.
+fn handle_of(entry: &EntrySummary, field: &str) -> String {
+    format!(
+        "{{{{vault:{}.{}.{}}}}}",
+        entry.id, entry.groups[0].id, field
+    )
+}
+fn write_field(entry: &EntrySummary, field: &str, path: &Path) -> Operation {
     Operation::Write(
         serde_json::from_value(
-            json!({"credentialId":id,"field":field,"target":{"type":"file","path":path}}),
+            json!({"value":handle_of(entry, field),"target":{"type":"file","path":path}}),
         )
         .unwrap(),
     )
 }
 /// Files take only non-secret fields; passwords and tokens are put in by vault itself.
-fn write(id: &str, path: &Path) -> Operation {
-    write_field(id, "account", path)
+fn write(entry: &EntrySummary, path: &Path) -> Operation {
+    write_field(entry, "account", path)
 }
 #[test]
 fn shared_interface_preserves_revision_trash_and_local_writes() {
@@ -550,7 +557,7 @@ fn shared_interface_preserves_revision_trash_and_local_writes() {
     // 密码、token 一律不落文件：由 vault 自己注入程序、页面或输入框，文件只写非密钥字段。
     for secret in ["secret", "password", "token"] {
         assert_eq!(
-            mcp.execute(write_field(&entry.id, secret, &target))
+            mcp.execute(write_field(&entry, secret, &target))
                 .unwrap_err()
                 .code,
             "SECRET_FILE_WRITE_FORBIDDEN"
@@ -558,7 +565,7 @@ fn shared_interface_preserves_revision_trash_and_local_writes() {
         assert!(!target.exists());
     }
     assert!(
-        !mcp.execute(write(&entry.id, &target))
+        !mcp.execute(write(&entry, &target))
             .unwrap()
             .to_string()
             .contains("FAKE_CORE_TEST_SECRET")
@@ -575,7 +582,7 @@ fn shared_interface_preserves_revision_trash_and_local_writes() {
             .is_err()
     );
     assert!(
-        mcp.execute(write(&entry.id, &dir.path().join("deleted.txt")))
+        mcp.execute(write(&entry, &dir.path().join("deleted.txt")))
             .is_err()
     );
     let trashed = desktop
@@ -686,8 +693,8 @@ fn six_permissions_revoke_live_sessions_and_do_not_restrict_desktop() {
             expected_revision: entry.revision,
         }]),
         Operation::CaptureTarget(CaptureRequest::default()),
-        Operation::Write(serde_json::from_value(json!({"credentialId":entry.id,"field":"secret","target":{"type":"auto","targetId":"unused"}})).unwrap()),
-        write(&entry.id, &dir.path().join("denied.txt")),
+        Operation::Write(serde_json::from_value(json!({"value":handle_of(&entry,"secret"),"target":{"type":"auto","targetId":"unused"}})).unwrap()),
+        write(&entry, &dir.path().join("denied.txt")),
     ];
     for op in operations {
         assert_eq!(mcp.execute(op).unwrap_err().code, "PERMISSION_DENIED");
@@ -741,7 +748,7 @@ fn file_and_window_permissions_are_independent_and_checked_before_execution() {
         "PERMISSION_DENIED"
     );
     assert!(
-        mcp.execute(write(&entry.id, &dir.path().join("allowed.txt")))
+        mcp.execute(write(&entry, &dir.path().join("allowed.txt")))
             .is_ok()
     );
     assert_eq!(
@@ -760,27 +767,16 @@ fn file_and_window_permissions_are_independent_and_checked_before_execution() {
     desktop.execute(Operation::SaveSettings(policy)).unwrap();
     assert!(mcp.tool_allowed("write_credential").unwrap());
     assert_eq!(
-        mcp.execute(write(&entry.id, &dir.path().join("denied.txt")))
+        mcp.execute(write(&entry, &dir.path().join("denied.txt")))
             .unwrap_err()
             .code,
         "PERMISSION_DENIED"
     );
-    // 窗口填写只有 auto 一种目标；凭据用引用式或句柄指名，结果相同。
-    let shown = mcp
-        .execute(Operation::Read(vec![entry.id.clone()]))
-        .unwrap();
-    let handle = shown[0]["groups"][0]["handles"]["password"]
-        .as_str()
-        .unwrap();
-    for credential in [
-        json!({"credentialId":entry.id,"field":"secret"}),
-        json!({"value":handle}),
-    ] {
-        let mut write = credential;
-        write["target"] = json!({"type":"auto","targetId":"invalid"});
-        let write = Operation::Write(serde_json::from_value(write).unwrap());
-        assert_eq!(mcp.execute(write).unwrap()["status"], "target_unavailable");
-    }
+    // 窗口填写只有 auto 一种目标，凭据用句柄指名。
+    let mut write = json!({"value":handle_of(&entry, "secret")});
+    write["target"] = json!({"type":"auto","targetId":"invalid"});
+    let write = Operation::Write(serde_json::from_value(write).unwrap());
+    assert_eq!(mcp.execute(write).unwrap()["status"], "target_unavailable");
     assert!(!dir.path().join("denied.txt").exists());
 }
 // auto 和 file 目标用 value 句柄指名要写入的值，与 command 的句柄是同一种：非密钥字段写进文件，
@@ -832,14 +828,12 @@ fn single_value_targets_take_a_handle_and_check_its_entry() {
     assert_eq!(secret.code, "SECRET_FILE_WRITE_FORBIDDEN");
     assert!(!path("secret.txt").exists());
 
+    // 引用式写法已删除：多出来的参数不被接受。
     let mut mixed = json!({"value":handle("password"),"credentialId":second.id,"field":"password"});
     mixed["target"] = json!({"type":"file","path":path("mixed.txt")});
-    let mixed = mcp
-        .execute(Operation::Write(serde_json::from_value(mixed).unwrap()))
-        .unwrap_err();
-    assert_eq!(mixed.details.unwrap()[0].field, "value");
+    assert!(serde_json::from_value::<vault_contracts::write::WriteArgs>(mixed).is_err());
 
-    // 句柄指向的条目被窗口填写规则拒绝：在运行前拒绝，不带 credentialId 也逃不过。
+    // 句柄指向的条目被窗口填写规则拒绝：在运行前拒绝。
     let mut policy = settings(&desktop);
     policy.mcp_entry_rules.insert(
         second.id.clone(),
@@ -922,7 +916,7 @@ fn command_handles_check_every_entry_and_metadata_lists_handles() {
         assert!(!text.contains("SECOND_HANDLE_TOKEN_4242"));
     }
 
-    // 只写句柄：不需要 credentialId，一条命令混用两个条目，输出里两处都是 ***。
+    // 只写句柄：一条命令混用两个条目的凭据，输出里两处都是 ***。
     let line = if cfg!(windows) {
         "echo A=%VAULT_A% B=%VAULT_B%"
     } else {
@@ -979,7 +973,7 @@ fn command_handles_check_every_entry_and_metadata_lists_handles() {
             .contains("A=***")
     );
 
-    // 既没有 credentialId 也没有句柄、或短占位符无条目可指：报错并指出字段，不运行任何程序。
+    // 没有句柄，或写了已停用的短占位符：报错并指出字段，不运行任何程序。
     let neither = Operation::Write(
         serde_json::from_value(json!({"target":{"type":"command","command":program}})).unwrap(),
     );
@@ -994,13 +988,13 @@ fn command_handles_check_every_entry_and_metadata_lists_handles() {
     assert_eq!(bare.details.unwrap()[0].field, "placeholder");
     let file = Operation::Write(
         serde_json::from_value(
-            json!({"field":"account","target":{"type":"file","path":dir.path().join("handles.txt")}}),
+            json!({"target":{"type":"file","path":dir.path().join("handles.txt")}}),
         )
         .unwrap(),
     );
     assert_eq!(
         mcp.execute(file).unwrap_err().details.unwrap()[0].field,
-        "credentialId"
+        "value"
     );
 }
 #[test]
