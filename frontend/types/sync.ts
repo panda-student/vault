@@ -3,21 +3,17 @@ import type { GroupSummary, Kind } from "./models";
 export type SyncKind = "folder" | "webdav" | "github";
 export type SyncChoice = "localWins" | "remoteWins" | "twoWay";
 
-export interface CredentialRef {
-  credentialId: string;
-  groupId?: string;
-}
-
+/** The secret a remote logs in with is named by a handle: `{{vault:<entry id>.<group id>.<field>}}`. */
 export type SyncTarget =
   | { kind: "folder"; directory: string; path?: string }
-  | { kind: "webdav"; url: string; path?: string; credential: CredentialRef }
+  | { kind: "webdav"; url: string; path?: string; credential: string }
   | {
       kind: "github";
       owner: string;
       repo: string;
       branch?: string;
       path?: string;
-      token: CredentialRef;
+      token: string;
     };
 
 export interface SyncOutcome {
@@ -59,12 +55,15 @@ export interface SyncSetup {
   create: boolean;
 }
 
+/** A credential group with the handle of each value it holds, keyed by field. */
+export type SyncGroup = GroupSummary & { handles: Record<string, string> };
+
 /** A vault entry whose group can supply a WebDAV password or GitHub token. */
 export interface SyncCredential {
   id: string;
   name: string;
   kind: Kind;
-  groups: GroupSummary[];
+  groups: SyncGroup[];
 }
 
 /** A sync location the AI asked for, waiting for the user's passphrase. */

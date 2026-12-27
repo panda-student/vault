@@ -2,12 +2,7 @@
 import { computed, reactive, ref, watch } from "vue";
 import type { UnwrapRef } from "vue";
 import type { VaultUI } from "../composables/useVault";
-import type {
-  CredentialRef,
-  SyncKind,
-  SyncSetup,
-  SyncTarget,
-} from "../types/sync";
+import type { SyncKind, SyncSetup, SyncTarget } from "../types/sync";
 import { message } from "../utils/errors";
 import {
   DEFAULT_SYNC_PATH,
@@ -27,6 +22,7 @@ const draft = reactive({
   url: "",
   repoUrl: "",
   path: DEFAULT_SYNC_PATH,
+  /** The handle of the secret the remote logs in with. */
   credential: "",
   create: false,
   passphrase: "",
@@ -34,49 +30,41 @@ const draft = reactive({
   intervalMinutes: 15 as number | "",
   deviceName: "",
 });
-/** The saved reference, sent back unchanged when the user keeps it. */
-const savedRef = ref<CredentialRef | null>(null);
+/** The saved handle, kept selectable when the list no longer offers it. */
+const savedHandle = ref("");
 const setupError = ref("");
 const testing = ref(false);
 /** Known from a connection test; an existing file needs its original passphrase. */
 const remoteExists = ref<boolean | null>(null);
 const status = computed(() => v.syncStatus);
 
-/** Entries whose groups can supply what the chosen backend needs. */
-const credentialOptions = computed(() =>
-  v.syncCredentials.flatMap((entry) =>
-    entry.groups
-      .filter((g) =>
-        draft.kind === "webdav" ? g.hasPassword : g.hasToken || g.hasPassword,
-      )
-      .map((g) => ({
-        value: `${entry.id}::${g.id}`,
-        label: [entry.name, g.environment, g.account]
-          .filter(Boolean)
-          .join(" · "),
-      })),
-  ),
-);
-
-/** The group an entry uses when no group is named: its only one. */
-function onlyGroup(id: string) {
-  const groups = v.syncCredentials.find((e) => e.id === id)?.groups ?? [];
-  return groups.length === 1 ? groups[0].id : undefined;
-}
-/** Name a group only when the entry has several, the way the saved one does;
- *  another spelling of the same choice would count as a new target. */
-function reference(): CredentialRef {
-  const [credentialId, groupId] = draft.credential.split("::");
-  const saved = savedRef.value;
-  if (
-    saved?.credentialId === credentialId &&
-    (saved.groupId ?? onlyGroup(credentialId)) === groupId
-  )
-    return { ...saved };
-  return groupId && groupId !== onlyGroup(credentialId)
-    ? { credentialId, groupId }
-    : { credentialId };
-}
+/** Each group offers the handle of the value the chosen backend logs in
+ *  with: a WebDAV password, or the token of a GitHub group that has one and
+ *  otherwise its password. */
+const credentialOptions = computed(() => {
+  const offered = v.syncCredentials.flatMap((entry) =>
+    entry.groups.flatMap((g) => {
+      const handle =
+        draft.kind === "webdav"
+          ? g.handles.password
+          : (g.handles.token ?? g.handles.password);
+      return handle
+        ? [
+            {
+              value: handle,
+              label: [entry.name, g.environment, g.account]
+                .filter(Boolean)
+                .join(" · "),
+            },
+          ]
+        : [];
+    }),
+  );
+  const saved = savedHandle.value;
+  return saved && !offered.some((option) => option.value === saved)
+    ? [{ value: saved, label: "原先选择的凭据（库里已找不到）" }, ...offered]
+    : offered;
+});
 function target(): SyncTarget {
   const path = draft.path.trim() || DEFAULT_SYNC_PATH;
   if (draft.kind === "folder")
@@ -86,7 +74,7 @@ function target(): SyncTarget {
       kind: "webdav",
       url: draft.url.trim(),
       path,
-      credential: reference(),
+      credential: draft.credential,
     };
   const repo = parseGitHubRepo(draft.repoUrl);
   return {
@@ -95,7 +83,7 @@ function target(): SyncTarget {
     repo: repo?.repo ?? "",
     branch: repo?.branch,
     path,
-    token: reference(),
+    token: draft.credential,
   };
 }
 /** What the repository address reads as, shown under the field. */
@@ -123,35 +111,31 @@ function setup(): SyncSetup {
 async function openSetup() {
   const current = status.value;
   const saved = current?.target;
+  // The saved handle is chosen from the start; the list only offers choices.
+  const handle =
+    saved?.kind === "webdav"
+      ? saved.credential
+      : saved?.kind === "github"
+        ? saved.token
+        : "";
+  savedHandle.value = handle;
   Object.assign(draft, {
     kind: saved?.kind ?? "folder",
     directory: saved?.kind === "folder" ? saved.directory : "",
     url: saved?.kind === "webdav" ? saved.url : "",
     repoUrl: saved?.kind === "github" ? githubAddress(saved) : "",
     path: saved?.path ?? DEFAULT_SYNC_PATH,
-    credential: "",
+    credential: handle,
     create: false,
     passphrase: "",
     confirm: "",
     intervalMinutes: current?.intervalMinutes ?? 15,
     deviceName: current?.deviceName ?? "",
   });
-  const credential =
-    saved?.kind === "webdav"
-      ? saved.credential
-      : saved?.kind === "github"
-        ? saved.token
-        : null;
-  savedRef.value = credential;
   setupError.value = "";
   setupDialog.value?.showModal();
   try {
     await v.loadSyncCredentials();
-    // Select the saved group; without a group id it is the entry's only one.
-    if (credential)
-      draft.credential = `${credential.credentialId}::${
-        credential.groupId ?? onlyGroup(credential.credentialId) ?? ""
-      }`;
     remoteExists.value = null;
   } catch (value) {
     setupError.value = message(value);
@@ -169,7 +153,7 @@ function invalid(): string {
   if (draft.kind === "github" && !parsedRepo.value)
     return "请填写仓库地址，例如 https://github.com/所有者/仓库名。";
   if (draft.kind !== "folder" && !draft.credential)
-    return "请选择库里保存账号或 Token 的凭据。";
+    return "请选择库里保存账号与密码或 Token 的凭据。";
   return "";
 }
 async function test() {
@@ -366,8 +350,8 @@ async function disable() {
             </option>
           </select>
           <small class="sync-hint"
-            >密码和 Token
-            只在本机使用，不保存在同步设置里；在库中轮换后自动生效。</small
+            >设置里只记所选凭据的句柄，密码和 Token
+            不写在里面；在库中轮换后自动生效。</small
           >
         </div>
       </template>

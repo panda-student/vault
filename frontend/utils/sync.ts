@@ -1,18 +1,6 @@
-import type {
-  CredentialRef,
-  SyncKind,
-  SyncStatus,
-  SyncTarget,
-} from "../types/sync";
+import type { SyncKind, SyncStatus, SyncTarget } from "../types/sync";
 
 export const DEFAULT_SYNC_PATH = "vault/vault-sync.vaultsync";
-
-function sameCredential(first: CredentialRef, second: CredentialRef) {
-  return (
-    first.credentialId === second.credentialId &&
-    first.groupId === second.groupId
-  );
-}
 
 export function sameSyncTarget(first: SyncTarget, second: SyncTarget) {
   if ((first.path ?? DEFAULT_SYNC_PATH) !== (second.path ?? DEFAULT_SYNC_PATH))
@@ -25,7 +13,7 @@ export function sameSyncTarget(first: SyncTarget, second: SyncTarget) {
       return (
         second.kind === "webdav" &&
         first.url === second.url &&
-        sameCredential(first.credential, second.credential)
+        first.credential === second.credential
       );
     case "github":
       return (
@@ -33,7 +21,7 @@ export function sameSyncTarget(first: SyncTarget, second: SyncTarget) {
         first.owner === second.owner &&
         first.repo === second.repo &&
         first.branch === second.branch &&
-        sameCredential(first.token, second.token)
+        first.token === second.token
       );
   }
 }
