@@ -1,5 +1,7 @@
 //! Remote sync data shapes shared by storage, the sync module and core.
 use super::credentials::EntryInput;
+use super::errors::{AppError, Result};
+use crate::write::handle_of;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -13,16 +15,7 @@ fn default_path() -> String {
 pub const DEFAULT_INTERVAL: u32 = 15;
 pub const MAX_INTERVAL: u32 = 24 * 60;
 
-/// A credential stored in the vault whose group supplies the remote's secret.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CredentialRef {
-    pub credential_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<String>,
-}
-
-/// Where the sync file lives. Secrets are referenced, never stored here.
+/// Where the sync file lives. Secrets are referenced by handle, never stored here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum SyncTarget {
@@ -36,7 +29,9 @@ pub enum SyncTarget {
         url: String,
         #[serde(default = "default_path")]
         path: String,
-        credential: CredentialRef,
+        /// The handle of the WebDAV password, `{{vault:<entry id>.<group id>.password}}`;
+        /// the account is the one of that credential group.
+        credential: String,
     },
     #[serde(rename_all = "camelCase")]
     Github {
@@ -46,7 +41,9 @@ pub enum SyncTarget {
         branch: Option<String>,
         #[serde(default = "default_path")]
         path: String,
-        token: CredentialRef,
+        /// The handle of the access token, `{{vault:<entry id>.<group id>.token}}`
+        /// (`secret` is the password, or else the token).
+        token: String,
     },
 }
 impl SyncTarget {
@@ -57,12 +54,46 @@ impl SyncTarget {
             Self::Github { .. } => "github",
         }
     }
-    pub fn credential(&self) -> Option<&CredentialRef> {
+    /// The handle of the secret a remote needs, if it needs one.
+    pub fn credential(&self) -> Option<&str> {
         match self {
             Self::Folder { .. } => None,
             Self::Webdav { credential, .. } => Some(credential),
             Self::Github { token, .. } => Some(token),
         }
+    }
+    /// The entry the handle names, when it is well formed.
+    pub fn credential_entry(&self) -> Option<&str> {
+        self.credential()
+            .and_then(handle_of)
+            .map(|handle| handle.entry_id)
+    }
+    /// Whether the secret a remote needs is named by one handle of a credential
+    /// group's password, token or secret. Checked before anything is read.
+    pub fn check_credential(&self) -> Result<()> {
+        let Some(handle) = self.credential() else {
+            return Ok(());
+        };
+        let named = handle_of(handle).filter(|handle| {
+            handle.scope.is_some()
+                && matches!(
+                    handle.field.to_ascii_lowercase().as_str(),
+                    "password" | "token" | "secret"
+                )
+        });
+        if named.is_none() {
+            let (field, example) = match self {
+                Self::Webdav { .. } => ("credential", "password"),
+                _ => ("token", "token"),
+            };
+            return Err(AppError::invalid().with(
+                field,
+                &format!(
+                    "请写库中凭据的句柄，例如 {{vault:<条目id>.<组id>.{example}>}}（search_entries 的 handles 里有）。"
+                ),
+            ));
+        }
+        Ok(())
     }
     /// Human-readable location without any secret.
     pub fn summary(&self) -> String {

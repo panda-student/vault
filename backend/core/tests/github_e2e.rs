@@ -111,9 +111,12 @@ fn rename(session: &CoreSession, title: &str, to: &str) {
         )
         .unwrap();
 }
-fn target(env: &Env, credential: &str) -> Value {
+/// A GitHub target whose token is named by the handle of the entry's one group.
+fn target(session: &CoreSession, env: &Env, credential: &str) -> Value {
+    let e = entry(session, "GitHub sync token");
+    assert_eq!(e["id"], credential);
     json!({"kind": "github", "owner": env.owner, "repo": env.repo, "path": env.path,
-           "token": {"credentialId": credential}})
+           "token": format!("{{{{vault:{}.{}.token}}}}", credential, e["groups"][0]["id"])})
 }
 
 #[test]
@@ -139,7 +142,7 @@ fn github_sync_end_to_end() {
     //    desktop user sees the request and types the passphrase.
     let waiting = {
         let mcp = mcp.clone();
-        let patch = json!({"sync": {"target": target(&env, &a_token), "create": true,
+        let patch = json!({"sync": {"target": target(&a, &env, &a_token), "create": true,
                                     "intervalMinutes": 0, "deviceName": "PC-A"}});
         std::thread::spawn(move || mcp.invoke("settings.mcpUpdate", patch))
     };
@@ -174,7 +177,7 @@ fn github_sync_end_to_end() {
     login(&b, "gamma");
     let b_token = token_entry(&b, &env);
     let setup = |passphrase: &str| {
-        json!({"target": target(&env, &b_token), "passphrase": passphrase,
+        json!({"target": target(&b, &env, &b_token), "passphrase": passphrase,
                "intervalMinutes": 0, "deviceName": "PC-B"})
     };
     let error = b
@@ -311,7 +314,7 @@ fn github_sync_end_to_end() {
     let c_token = token_entry(&c, &env);
     c.invoke(
         "sync.configure",
-        json!({"target": target(&env, &c_token), "passphrase": passphrase}),
+        json!({"target": target(&c, &env, &c_token), "passphrase": passphrase}),
     )
     .unwrap();
     let status = c

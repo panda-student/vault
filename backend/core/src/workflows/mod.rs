@@ -1,7 +1,7 @@
 //! Authorized action routing; policy checks and concurrency gates live in the session.
 use crate::context::{CoreSession, configuration_path};
 use vault_permissions as permissions;
-mod projection;
+pub(crate) mod projection;
 use projection as ai;
 use serde_json::{Value, json};
 use vault_common::json::encoded;

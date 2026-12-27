@@ -1,7 +1,7 @@
 //! AI-safe projection: redact before filtering to prevent a search oracle.
 use serde_json::{Map, Value, json};
 use vault_contracts::{
-    credentials::{Kind, Settings},
+    credentials::{GroupSummary, Kind, Settings},
     errors::{AppError, Result},
     operations::Search,
     write::Handle,
@@ -9,34 +9,37 @@ use vault_contracts::{
 use vault_credentials::CredentialService;
 use vault_permissions::output::SharedGuard;
 
+/// The handles a write or a sync target takes for one group, so a credential
+/// is used without a second call. A handle names its credential and holds no
+/// secret.
+pub(crate) fn with_handles(entry_id: &str, group: &GroupSummary) -> Value {
+    let has_secret = group.has_password || group.has_token;
+    let mut handles = Map::new();
+    for (field, present) in [
+        ("password", group.has_password),
+        ("token", group.has_token),
+        ("secret", has_secret),
+        ("basic", has_secret),
+        ("account", !group.account.is_empty()),
+    ] {
+        if present {
+            handles.insert(
+                field.into(),
+                json!(Handle::placeholder(entry_id, &group.id, field)),
+            );
+        }
+    }
+    let mut value = json!(group);
+    value["handles"] = Value::Object(handles);
+    value
+}
+
 pub(crate) fn metadata(core: &CredentialService, guard: &SharedGuard, id: &str) -> Result<Value> {
     let summary = core.summary(id)?;
-    // Each group lists the handles a command target takes, so a credential is
-    // used without a second call. A handle names its credential and holds no secret.
     let groups: Vec<Value> = summary
         .groups
         .iter()
-        .map(|group| {
-            let has_secret = group.has_password || group.has_token;
-            let mut handles = Map::new();
-            for (field, present) in [
-                ("password", group.has_password),
-                ("token", group.has_token),
-                ("secret", has_secret),
-                ("basic", has_secret),
-                ("account", !group.account.is_empty()),
-            ] {
-                if present {
-                    handles.insert(
-                        field.into(),
-                        json!(Handle::placeholder(&summary.id, &group.id, field)),
-                    );
-                }
-            }
-            let mut value = json!(group);
-            value["handles"] = Value::Object(handles);
-            value
-        })
+        .map(|group| with_handles(&summary.id, group))
         .collect();
     vault_permissions::output::scrub(
         guard,

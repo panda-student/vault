@@ -2,12 +2,13 @@
 //! caller asks for a new target and waits for the user's confirmation there.
 //!
 //! Nothing reaches the network for an MCP request until the user has seen the
-//! location and answered: the referenced credential is only read afterwards.
+//! location and answered: the credential a handle names is only read afterwards.
 use super::{CONFIG, STATE, STATUS, SyncConfig, default_device, folder_directory, not_configured};
 use crate::{
     approval::{Approval, Messages},
     context::CoreSession,
     transfer::{MCP_WAIT, desktop_online},
+    workflows::projection::with_handles,
 };
 use serde_json::{Value, json};
 use vault_common::json::encoded;
@@ -71,6 +72,7 @@ impl CoreSession {
 
     /// Check that the target is reachable and writable without changing anything.
     pub(crate) fn sync_test(&self, setup: SyncSetup) -> Result<Value> {
+        setup.target.check_credential()?;
         let store = self.open_store(&setup.target)?;
         store.prepare(false)?;
         Ok(json!({"remoteExists": probe(store.as_ref())?}))
@@ -86,8 +88,9 @@ impl CoreSession {
         self.sync_status()
     }
 
-    /// Entries whose groups can supply a WebDAV password or a GitHub token.
-    /// Metadata only; the desktop shows these for the user to pick from.
+    /// Entries whose groups can supply a WebDAV password or a GitHub token,
+    /// each group with the handles of its values. Metadata only; the desktop
+    /// shows these for the user to pick from.
     pub(crate) fn sync_credentials(&self) -> Result<Value> {
         let entries: Vec<Value> = self
             .service
@@ -100,7 +103,7 @@ impl CoreSession {
                     "id": e.id,
                     "name": e.name,
                     "kind": e.kind,
-                    "groups": e.groups,
+                    "groups": e.groups.iter().map(|g| with_handles(&e.id, g)).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -121,8 +124,8 @@ impl CoreSession {
                 location: c.target.summary(),
                 credential_name: c
                     .target
-                    .credential()
-                    .and_then(|r| self.credential_name(&r.credential_id)),
+                    .credential_entry()
+                    .and_then(|id| self.credential_name(id)),
                 create: c.create,
                 requested_at: at,
             });
@@ -208,9 +211,12 @@ impl CoreSession {
     }
 
     /// Ask the desktop user, who sees the location and types the passphrase.
-    /// Only the target's shape is checked here: no credential is read and no
-    /// request leaves this computer before the user approves.
+    /// Only the target's shape is checked here, the handle included: no
+    /// credential is read and no request leaves this computer before the user
+    /// approves. A wrong handle is the caller's to fix whether or not the
+    /// desktop is open, so it is answered first.
     fn request_target(&self, connect: Connect) -> Result<()> {
+        connect.target.check_credential()?;
         if !desktop_online(self)? {
             return Err(AppError::new(
                 "DESKTOP_OFFLINE",
@@ -241,6 +247,7 @@ impl CoreSession {
             .as_deref()
             .map(checked_device)
             .transpose()?;
+        connect.target.check_credential()?;
         let run = self.service.sync.lock_run()?;
         let current = self.sync_config()?;
         let same_target = current.as_ref().is_some_and(|c| c.target == connect.target);

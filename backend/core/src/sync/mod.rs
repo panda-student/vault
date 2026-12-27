@@ -25,9 +25,10 @@ use vault_contracts::{
         sync::{RemoteStore, RemoteStoreFactory},
     },
     sync::{
-        CredentialRef, DEFAULT_INTERVAL, ResolvedTarget, SyncChoice, SyncConflict, SyncError,
-        SyncOutcome, SyncRecord, SyncStatusView, SyncTarget,
+        DEFAULT_INTERVAL, ResolvedTarget, SyncChoice, SyncConflict, SyncError, SyncOutcome,
+        SyncRecord, SyncStatusView, SyncTarget,
     },
+    write::handle_of,
 };
 use vault_sync::merge::{self, Base, Input};
 use vault_transfer::sync::{self as container, SyncKey};
@@ -271,8 +272,8 @@ impl CoreSession {
         self.service.sync.stores.open(&self.resolve_target(target)?)
     }
 
-    /// The target with its secrets read from the referenced vault entry, read
-    /// fresh on every run so a rotated token takes effect at once.
+    /// The target with its secrets read from the vault through the handles it
+    /// names, read fresh on every run so a rotated token takes effect at once.
     fn resolve_target(&self, target: &SyncTarget) -> Result<ResolvedTarget> {
         Ok(match target {
             SyncTarget::Folder { directory, path } => ResolvedTarget::Folder {
@@ -284,11 +285,11 @@ impl CoreSession {
                 path,
                 credential,
             } => {
-                let (account, password) = self.credential_secret(credential, |g| &g.password)?;
+                let (username, password) = self.credential_secret(credential)?;
                 ResolvedTarget::Webdav {
                     url: url.clone(),
                     path: path.clone(),
-                    username: account,
+                    username,
                     password,
                 }
             }
@@ -299,13 +300,7 @@ impl CoreSession {
                 path,
                 token,
             } => {
-                let (_, token) = self.credential_secret(token, |g| {
-                    if g.token.is_empty() {
-                        &g.password
-                    } else {
-                        &g.token
-                    }
-                })?;
+                let (_, token) = self.credential_secret(token)?;
                 ResolvedTarget::Github {
                     owner: owner.clone(),
                     repo: repo.clone(),
@@ -317,26 +312,24 @@ impl CoreSession {
         })
     }
 
-    /// Account and one secret of the referenced group. Trusted internal read:
-    /// the values only reach the remote store, never any output.
-    fn credential_secret(
-        &self,
-        reference: &CredentialRef,
-        pick: impl Fn(&vault_contracts::credentials::CredentialGroup) -> &String,
-    ) -> Result<(String, Zeroizing<String>)> {
+    /// The account and the secret one handle names, read by the same function
+    /// as every write. Trusted internal read: the values only reach the remote
+    /// store, never any output.
+    fn credential_secret(&self, handle: &str) -> Result<(String, Zeroizing<String>)> {
+        let selection = handle_of(handle)
+            .map(|handle| handle.selection())
+            .ok_or_else(credential_missing)?;
         let detail = self
             .service
             .storage
-            .get(&reference.credential_id)
+            .get(&selection.entry_id)
             .map_err(|_| credential_missing())?;
         let group = detail
-            .group(reference.group_id.as_deref())
+            .group(selection.group_id.as_deref())
             .map_err(|_| credential_missing())?;
-        let secret = pick(group);
-        if secret.is_empty() {
-            return Err(credential_missing());
-        }
-        Ok((group.account.clone(), Zeroizing::new(secret.clone())))
+        let secret =
+            vault_filling::value_of(&detail, &selection).map_err(|_| credential_missing())?;
+        Ok((group.account.clone(), Zeroizing::new(secret)))
     }
 
     pub(crate) fn sync_status(&self) -> Result<SyncStatusView> {
@@ -355,8 +348,8 @@ impl CoreSession {
             location: Some(config.target.summary()),
             credential_name: config
                 .target
-                .credential()
-                .and_then(|r| self.credential_name(&r.credential_id)),
+                .credential_entry()
+                .and_then(|id| self.credential_name(id)),
             target: Some(config.target.clone()),
             interval_minutes: config.interval_minutes,
             device_name: config.device_name.clone(),

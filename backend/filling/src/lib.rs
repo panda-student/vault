@@ -9,6 +9,7 @@ mod inject;
 mod tests;
 mod value;
 mod write;
+pub use value::value_of;
 use vault_contracts::write::WriteArgs;
 #[derive(Default)]
 pub struct FillingService;

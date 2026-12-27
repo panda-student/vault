@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use vault_contracts::ports::sync::{RemoteObject, RemoteState, RemoteStore, RemoteStoreFactory};
 use vault_contracts::sync::ResolvedTarget;
+use vault_contracts::write::Handle;
 
 const PASSPHRASE: &str = "correct horse battery";
 
@@ -17,10 +18,16 @@ struct Remote {
     refuse: AtomicUsize,
     /// Times a store was opened, i.e. a credential was resolved for the network.
     opened: AtomicUsize,
+    /// Each store as it was opened: the kind of target, the name it logs in
+    /// as and the secret, exactly as resolved from the vault.
+    logins: Mutex<Vec<[String; 3]>>,
 }
 impl Remote {
     fn bytes(&self) -> Option<Vec<u8>> {
         self.file.lock().unwrap().as_ref().map(|(b, _)| b.clone())
+    }
+    fn last_login(&self) -> [String; 3] {
+        self.logins.lock().unwrap().last().cloned().unwrap()
     }
 }
 struct Store(Arc<Remote>);
@@ -61,8 +68,27 @@ impl RemoteStore for Store {
 }
 struct Stores(Arc<Remote>);
 impl RemoteStoreFactory for Stores {
-    fn open(&self, _: &ResolvedTarget) -> Result<Box<dyn RemoteStore>> {
+    fn open(&self, target: &ResolvedTarget) -> Result<Box<dyn RemoteStore>> {
         self.0.opened.fetch_add(1, Ordering::SeqCst);
+        let kind = match target {
+            ResolvedTarget::Folder { .. } => return Ok(Box::new(Store(self.0.clone()))),
+            ResolvedTarget::Webdav { .. } => "webdav",
+            ResolvedTarget::Github { .. } => "github",
+        };
+        let (name, secret) = match target {
+            ResolvedTarget::Webdav {
+                username, password, ..
+            } => (username.clone(), password.to_string()),
+            ResolvedTarget::Github {
+                owner, repo, token, ..
+            } => (format!("{owner}/{repo}"), token.to_string()),
+            _ => unreachable!(),
+        };
+        self.0
+            .logins
+            .lock()
+            .unwrap()
+            .push([kind.to_owned(), name, secret]);
         Ok(Box::new(Store(self.0.clone())))
     }
 }
@@ -260,25 +286,349 @@ fn a_busy_remote_is_retried_then_reported() {
     assert_eq!(titles(&b.session), ["alpha", "beta", "gamma"]);
 }
 
+/// An entry whose two groups hold what a remote logs in with: an account with
+/// a password, and a token.
+fn sync_source(session: &CoreSession) -> EntrySummary {
+    session
+        .call::<Vec<EntrySummary>>(Operation::Create(vec![serde_json::from_value(
+            json!({
+                "kind": "api", "title": "Sync source",
+                "services": [{"protocol": "custom", "url": "https://example.invalid"}],
+                "groups": [
+                    {"environment": "prod", "account": "dav-user", "password": "FAKE_SYNC_PASSWORD_1"},
+                    {"environment": "prod", "account": "git-user", "token": "FAKE_SYNC_TOKEN_1"}
+                ]
+            }),
+        )
+        .unwrap()]))
+        .unwrap()
+        .remove(0)
+}
+
+/// The field an error names first, as the caller corrects it.
+fn field_of(error: &AppError) -> String {
+    error
+        .details
+        .as_deref()
+        .unwrap_or_default()
+        .first()
+        .map(|issue| issue.field.clone())
+        .unwrap_or_default()
+}
+
 #[test]
-fn referenced_credential_must_exist() {
+fn a_target_names_its_secret_by_handle_and_the_store_gets_that_value() {
     let remote = Arc::new(Remote::default());
     let a = device(&remote);
+    let entry = sync_source(&a.session);
+    let (login, pat) = (&entry.groups[0], &entry.groups[1]);
+    assert_eq!(
+        (login.account.as_str(), pat.account.as_str()),
+        ("dav-user", "git-user")
+    );
+    let handle = |group: &str, field: &str| Handle::placeholder(&entry.id, group, field);
+
+    // WebDAV: the password the handle names and the account of its group.
+    let status = a
+        .session
+        .invoke(
+            "sync.configure",
+            json!({
+                "target": {
+                    "kind": "webdav", "url": "https://dav.example.com",
+                    "credential": handle(&login.id, "password")
+                },
+                "passphrase": PASSPHRASE,
+            }),
+        )
+        .unwrap();
+    assert_eq!(status["configured"], true);
+    assert_eq!(
+        status["target"]["credential"],
+        handle(&login.id, "password")
+    );
+    // The entry is shown by its display name, which for a site is its host.
+    assert_eq!(status["credentialName"], "example.invalid");
+    assert_eq!(
+        remote.last_login(),
+        ["webdav", "dav-user", "FAKE_SYNC_PASSWORD_1"].map(str::to_owned)
+    );
+
+    // GitHub: the token of the other group, by its own handle.
+    let status = a
+        .session
+        .invoke(
+            "sync.configure",
+            json!({
+                "target": {
+                    "kind": "github", "owner": "o", "repo": "r",
+                    "token": handle(&pat.id, "token")
+                },
+                "passphrase": PASSPHRASE,
+            }),
+        )
+        .unwrap();
+    assert_eq!(status["target"]["token"], handle(&pat.id, "token"));
+    assert_eq!(
+        remote.last_login(),
+        ["github", "o/r", "FAKE_SYNC_TOKEN_1"].map(str::to_owned)
+    );
+    // The status shows the handle, never a value.
+    assert!(!status.to_string().contains("FAKE_SYNC"));
+
+    // A rotated token is in use by the next run: the handle is read every time.
+    let current = a
+        .session
+        .service
+        .storage
+        .list("", None)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == entry.id)
+        .unwrap();
+    let patch = serde_json::from_value(json!({
+        "id": current.id, "expectedRevision": current.revision,
+        "groups": [{"id": pat.id, "token": "FAKE_SYNC_TOKEN_2"}]
+    }))
+    .unwrap();
+    a.session.execute(Operation::Update(vec![patch])).unwrap();
+    a.session.invoke("sync.run", json!({})).unwrap();
+    assert_eq!(
+        remote.last_login(),
+        ["github", "o/r", "FAKE_SYNC_TOKEN_2"].map(str::to_owned)
+    );
+
+    // `secret` is read as anywhere else: the password of a group that has one.
+    a.session
+        .invoke(
+            "sync.configure",
+            json!({
+                "target": {
+                    "kind": "github", "owner": "o", "repo": "r",
+                    "token": handle(&login.id, "secret")
+                },
+                "passphrase": PASSPHRASE,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        remote.last_login(),
+        ["github", "o/r", "FAKE_SYNC_PASSWORD_1"].map(str::to_owned)
+    );
+
+    // The MCP status names neither the entry nor the handle: a permission
+    // rule may hide the entry.
+    allow_settings(&a.session);
+    let view = a
+        .session
+        .mcp_session()
+        .invoke("sync.mcpRun", json!({}))
+        .unwrap();
+    assert_eq!(view["configured"], true);
+    assert!(view.get("target").is_none());
+    assert!(view.get("credentialName").is_none());
+    assert!(!view.to_string().contains("FAKE_SYNC"));
+}
+
+#[test]
+fn a_remote_secret_must_be_one_handle_of_a_groups_password_token_or_secret() {
+    let remote = Arc::new(Remote::default());
+    let a = device(&remote);
+    let entry = sync_source(&a.session);
+    let login = &entry.groups[0];
+    let placeholder = |field: &str| Handle::placeholder(&entry.id, &login.id, field);
+    for (named, handle) in [
+        ("no field", format!("{{{{vault:{}}}}}", entry.id)),
+        (
+            "a field of the entry",
+            format!("{{{{vault:{}.url}}}}", entry.id),
+        ),
+        ("the account", placeholder("account")),
+        ("a basic pair", placeholder("basic")),
+        (
+            "a filter",
+            format!("{{{{vault:{}.{}.token|base64}}}}", entry.id, login.id),
+        ),
+        ("a retired short name", "{{token}}".to_string()),
+        ("a bare entry id", entry.id.clone()),
+    ] {
+        let target = json!({
+            "kind": "webdav", "url": "https://dav.example.com", "credential": handle
+        });
+        let error = a
+            .session
+            .invoke(
+                "sync.configure",
+                json!({"target": target, "passphrase": PASSPHRASE}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "INVALID_INPUT", "{named}");
+        assert_eq!(field_of(&error), "credential", "{named}");
+        let error = a
+            .session
+            .invoke("sync.test", json!({"target": target}))
+            .unwrap_err();
+        assert_eq!(error.code, "INVALID_INPUT", "{named}");
+    }
+    // GitHub corrects the field it names.
+    let error = a
+        .session
+        .invoke(
+            "sync.configure",
+            json!({
+                "target": {"kind": "github", "owner": "o", "repo": "r", "token": "git-user"},
+                "passphrase": PASSPHRASE,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(field_of(&error), "token");
+    // The reference used before handles: an entry id with its group id.
     let error = a
         .session
         .invoke(
             "sync.configure",
             json!({
                 "target": {
-                    "kind": "webdav",
-                    "url": "https://dav.example.com",
-                    "credential": {"credentialId": "missing"}
+                    "kind": "github", "owner": "o", "repo": "r",
+                    "token": {"credentialId": entry.id, "groupId": login.id}
+                },
+                "passphrase": PASSPHRASE,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "INVALID_INPUT");
+    // Nothing was read, nothing reached the remote and nothing was saved.
+    assert_eq!(remote.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        a.session.invoke("sync.status", json!({})).unwrap()["configured"],
+        false
+    );
+}
+
+#[test]
+fn a_handle_that_names_no_stored_secret_is_refused_and_nothing_is_saved() {
+    let remote = Arc::new(Remote::default());
+    let a = device(&remote);
+    let entry = sync_source(&a.session);
+    let login = &entry.groups[0];
+    for (named, handle) in [
+        (
+            "another entry",
+            Handle::placeholder(&uuid::Uuid::new_v4().to_string(), &login.id, "password"),
+        ),
+        (
+            "a field the group lacks",
+            Handle::placeholder(&entry.id, &login.id, "token"),
+        ),
+        (
+            "a group the entry lacks",
+            Handle::placeholder(&entry.id, "another-group", "password"),
+        ),
+    ] {
+        let error = a
+            .session
+            .invoke(
+                "sync.configure",
+                json!({
+                    "target": {
+                        "kind": "webdav", "url": "https://dav.example.com",
+                        "credential": handle
+                    },
+                    "passphrase": PASSPHRASE,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "SYNC_CREDENTIAL_MISSING", "{named}");
+    }
+    // An entry in the trash no longer supplies its secret.
+    a.session
+        .execute(Operation::Delete(vec![EntryVersion {
+            id: entry.id.clone(),
+            expected_revision: entry.revision,
+        }]))
+        .unwrap();
+    let error = a
+        .session
+        .invoke(
+            "sync.configure",
+            json!({
+                "target": {
+                    "kind": "webdav", "url": "https://dav.example.com",
+                    "credential": Handle::placeholder(&entry.id, &login.id, "password")
                 },
                 "passphrase": PASSPHRASE,
             }),
         )
         .unwrap_err();
     assert_eq!(error.code, "SYNC_CREDENTIAL_MISSING");
+    assert!(!format!("{error:?}").contains("FAKE_SYNC"));
+    assert_eq!(remote.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        a.session.invoke("sync.status", json!({})).unwrap()["configured"],
+        false
+    );
+}
+
+#[test]
+fn an_mcp_target_is_checked_before_the_desktop_is_asked() {
+    let remote = Arc::new(Remote::default());
+    let b = device(&remote);
+    let entry = sync_source(&b.session);
+    allow_settings(&b.session);
+    let mcp = b.session.mcp_session();
+    // A malformed handle is the caller's to fix: answered before anything
+    // else, even while the desktop is closed. The user is never asked.
+    let error = mcp
+        .invoke(
+            "settings.mcpUpdate",
+            json!({"sync": {"target": {
+                "kind": "github", "owner": "o", "repo": "r", "token": "{{token}}"
+            }}}),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "INVALID_INPUT");
+    assert!(b.session.invoke("sync.pending", json!({})).unwrap()["pending"].is_null());
+    assert_eq!(remote.opened.load(Ordering::SeqCst), 0);
+
+    // A well-formed one waits for the desktop, then reaches it with the name
+    // of the entry it uses.
+    assert_eq!(
+        mcp.invoke(
+            "settings.mcpUpdate",
+            json!({"sync": {"target": {
+                "kind": "github", "owner": "o", "repo": "r",
+                "token": Handle::placeholder(&entry.id, &entry.groups[1].id, "token")
+            }}})
+        )
+        .unwrap_err()
+        .code,
+        "DESKTOP_OFFLINE"
+    );
+    go_online(&b.session);
+    let handle = Handle::placeholder(&entry.id, &entry.groups[1].id, "token");
+    let waiting = {
+        let mcp = mcp.clone();
+        std::thread::spawn(move || {
+            mcp.invoke(
+                "settings.mcpUpdate",
+                json!({"sync": {"target": {
+                    "kind": "github", "owner": "o", "repo": "r", "token": handle
+                }}}),
+            )
+        })
+    };
+    let request = wait_for_request(&b.session);
+    assert_eq!(request["credentialName"], "example.invalid");
+    assert_eq!(
+        request["location"],
+        "github.com/o/r/vault/vault-sync.vaultsync"
+    );
+    // Nothing was read before the user answered.
+    assert_eq!(remote.opened.load(Ordering::SeqCst), 0);
+    b.session
+        .invoke("sync.respond", json!({"id": request["id"], "cancel": true}))
+        .unwrap();
+    assert_eq!(waiting.join().unwrap().unwrap_err().code, "SYNC_CANCELLED");
 }
 
 fn allow_settings(session: &CoreSession) {

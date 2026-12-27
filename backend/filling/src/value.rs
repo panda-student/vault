@@ -1,7 +1,7 @@
-//! The one place a stored value is read for a write. Every target names its
-//! values the same way, so the fields a write may name and the answer to a
-//! wrong one are the same whether the value goes into a command, a window or a
-//! file.
+//! The one place a stored value is read for a write or for a remote sync. Every
+//! caller names its values the same way, by handle, so the fields that may be
+//! named and the answer to a wrong one are the same whether the value goes
+//! into a command, a window, a file or a sync store.
 use base64::Engine;
 use vault_contracts::{
     credentials::EntryDetail,
@@ -11,8 +11,8 @@ use vault_contracts::{
 use zeroize::Zeroizing;
 
 /// The value a selection names. Plaintext leaves this function only into a
-/// target of the write, never into an answer to the caller.
-pub(crate) fn value_of(entry: &EntryDetail, selection: &Selection) -> Result<String> {
+/// target of the write or a sync store, never into an answer to a caller.
+pub fn value_of(entry: &EntryDetail, selection: &Selection) -> Result<String> {
     let Selection {
         group_id,
         service_id,
